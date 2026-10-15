@@ -835,6 +835,7 @@ export class ReportsService {
         // Get all customers that have at least one unpaid sale
         const customers = await this.prisma.customers.findMany({
             where: {
+                IsTestCustomer: false,
                 Sales: {
                     some: {
                         BalanceAmount: { gt: 0 },
