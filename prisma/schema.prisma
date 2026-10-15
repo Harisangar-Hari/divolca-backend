@@ -45,19 +45,20 @@ model Categories2 {
 }
 
 model CreditPayments {
-  Id     String   @id(map: "PK_CreditPayments") @db.Uuid
-  SaleId String?   @db.Uuid
-  Amount Decimal  @db.Decimal
-  PaidAt DateTime @db.Timestamptz(6)
-  CustomerId    String?   @db.Uuid   // ✅ NEW
-  Note   String?
-  PaymentMethod String   @default("cash")  // 'cash' | 'card' | 'cheque' | 'bank_transfer'
-  Reference     String?                     // cheque number, bank ref, card ref
-  ChequeDate    DateTime? @db.Timestamptz(6) // only when method = 'cheque'
-  Status        String   @default("cleared") // 'pending' | 'cleared' | 'bounced' — mostly for cheque
-  ClearedAt     DateTime? @db.Timestamptz(6) // when a pending cheque is confirmed
-  Sales  Sales?    @relation(fields: [SaleId], references: [Id], onDelete: Cascade, onUpdate: NoAction, map: "FK_CreditPayments_Sales_SaleId")
-  Customers Customers? @relation(fields: [CustomerId], references: [Id], onDelete: SetNull, onUpdate: NoAction, map: "FK_CreditPayments_Customers_CustomerId")
+  Id            String     @id(map: "PK_CreditPayments") @db.Uuid
+  SaleId        String?    @db.Uuid
+  Amount        Decimal    @db.Decimal
+  PaidAt        DateTime   @db.Timestamptz(6)
+  CustomerId    String?    @db.Uuid // ✅ NEW
+  Note          String?
+  PaymentMethod String     @default("cash") // 'cash' | 'card' | 'cheque' | 'bank_transfer'
+  Reference     String? // cheque number, bank ref, card ref
+  ChequeDate    DateTime?  @db.Timestamptz(6) // only when method = 'cheque'
+  Status        String     @default("cleared") // 'pending' | 'cleared' | 'bounced' — mostly for cheque
+  ClearedAt     DateTime?  @db.Timestamptz(6) // when a pending cheque is confirmed
+  Sales         Sales?     @relation(fields: [SaleId], references: [Id], onDelete: Cascade, onUpdate: NoAction, map: "FK_CreditPayments_Sales_SaleId")
+  Customers     Customers? @relation(fields: [CustomerId], references: [Id], onDelete: SetNull, onUpdate: NoAction, map: "FK_CreditPayments_Customers_CustomerId")
+
   @@index([SaleId], map: "IX_CreditPayments_SaleId")
 }
 
@@ -80,60 +81,60 @@ model CustomerLedgerEntries {
 }
 
 model Customers {
-  Id                    String                  @id(map: "PK_Customers") @db.Uuid
-  Name                  String
-  Phone                 String
-  Email                 String?                 @unique
-  Address               String?                 // Full address
-  DeliveryAddress       String?                 // Separate delivery address
-  BillingAddress        String?                 // Separate billing address
-  City                  String?
-  State                 String?
-  PostalCode            String?
-  Country               String?                 @default("Bangladesh")
-  AdvanceBalance   Decimal @default(0.0) @db.Decimal   // ✅ NEW — usable overpayment
-  PendingAdvance   Decimal @default(0.0) @db.Decimal   // ✅ NEW — overpayment from pending cheque
-  IsTestCustomer Boolean  @default(false)  // adjust as needed
-  
+  Id              String  @id(map: "PK_Customers") @db.Uuid
+  Name            String
+  Phone           String
+  Email           String? @unique
+  Address         String? // Full address
+  DeliveryAddress String? // Separate delivery address
+  BillingAddress  String? // Separate billing address
+  City            String?
+  State           String?
+  PostalCode      String?
+  Country         String? @default("Bangladesh")
+  AdvanceBalance  Decimal @default(0.0) @db.Decimal // ✅ NEW — usable overpayment
+  PendingAdvance  Decimal @default(0.0) @db.Decimal // ✅ NEW — overpayment from pending cheque
+  IsTestCustomer  Boolean @default(false) // adjust as needed
+
   // Additional contact info
-  AlternativePhone      String?
-  Fax                   String?
-  Website               String?
-  
+  AlternativePhone String?
+  Fax              String?
+  Website          String?
+
   // Credit Specific Fields
-  CreditLimit           Decimal?                @default(0.0) @db.Decimal
-  CreditBalance         Decimal                 @default(0.0) @db.Decimal
-  AvailableCredit       Decimal?                @default(0.0) @db.Decimal
-  
+  CreditLimit     Decimal? @default(0.0) @db.Decimal
+  CreditBalance   Decimal  @default(0.0) @db.Decimal
+  AvailableCredit Decimal? @default(0.0) @db.Decimal
+
   // Customer Details
-  CompanyName           String?
-  TaxNumber             String?                 // TIN/VAT/GST
-  CustomerType          CustomerType            @default(RETAIL)
-  
+  CompanyName  String?
+  TaxNumber    String? // TIN/VAT/GST
+  CustomerType CustomerType @default(RETAIL)
+
   // Status & Management
-  IsActive              Boolean                 @default(true)
-  IsBlocked             Boolean                 @default(false)
-  BlockReason           String?
-  CreditRiskScore       Int?                    // 1-10 rating
-  PaymentTerms          String?                 // "Net 30", "Due on receipt"
-  Notes                 String?
-  
+  IsActive        Boolean @default(true)
+  IsBlocked       Boolean @default(false)
+  BlockReason     String?
+  CreditRiskScore Int? // 1-10 rating
+  PaymentTerms    String? // "Net 30", "Due on receipt"
+  Notes           String?
+
   // Timestamps
-  CreatedAt             DateTime                @db.Timestamptz(6)
-  UpdatedAt             DateTime?                @updatedAt @db.Timestamptz(6)
-  LastPurchaseDate      DateTime?
-  LastPaymentDate       DateTime?
-  
+  CreatedAt        DateTime  @db.Timestamptz(6)
+  UpdatedAt        DateTime? @updatedAt @db.Timestamptz(6)
+  LastPurchaseDate DateTime?
+  LastPaymentDate  DateTime?
+
   // Existing fields
-  LoyaltyPoints         Int                     @default(0)
-  LoyaltyTier           String                  @default("")
-  TotalSpent            Decimal                 @default(0.0) @db.Decimal
-  
+  LoyaltyPoints Int     @default(0)
+  LoyaltyTier   String  @default("")
+  TotalSpent    Decimal @default(0.0) @db.Decimal
+
   // Relations
   CustomerLedgerEntries CustomerLedgerEntries[]
   Sales                 Sales[]
   Quotations            Quotations[]
-  CreditPayments CreditPayments[]   // ✅ add this
+  CreditPayments        CreditPayments[] // ✅ add this
 }
 
 // Add enum for customer type
@@ -180,12 +181,13 @@ model Products {
   ImageUrl        String?
   CategoryId      String            @db.Uuid
   BrandId         String?           @db.Uuid
+  IsTestProduct   Boolean           @default(false)
   Categories      Categories        @relation(fields: [CategoryId], references: [Id], onDelete: Cascade, onUpdate: NoAction, map: "FK_Products_Categories_CategoryId")
   Brands          Brands?           @relation(fields: [BrandId], references: [Id], onDelete: SetNull, onUpdate: NoAction, map: "FK_Products_Brands_BrandId")
   PurchaseItems   PurchaseItems[]
   SaleItems       SaleItems[]
   SaleReturnItems SaleReturnItems[]
-  QuotationItems        QuotationItems[]
+  QuotationItems  QuotationItems[]
 
   @@index([CategoryId], map: "IX_Products_CategoryId")
   @@index([BrandId], map: "IX_Products_BrandId")
@@ -206,7 +208,7 @@ model PurchaseItems {
 
 model Purchases {
   Id               String             @id(map: "PK_Purchases") @db.Uuid
-  PurchaseNumber   String?             @unique 
+  PurchaseNumber   String?            @unique
   InvoiceNumber    String
   PurchaseDate     DateTime           @db.Timestamptz(6)
   GrandTotal       Decimal            @db.Decimal
@@ -281,7 +283,7 @@ model Sales {
   ReturnedAmount        Decimal                 @default(0.0) @db.Decimal
   InvoiceDiscount       Decimal                 @default(0.0) @db.Decimal
   SubTotal              Decimal                 @default(0.0) @db.Decimal
-  DeliveryDiscount  Decimal @default(0.0) @db.Decimal
+  DeliveryDiscount      Decimal                 @default(0.0) @db.Decimal
   CreditPayments        CreditPayments[]
   CustomerLedgerEntries CustomerLedgerEntries[]
   SaleItems             SaleItems[]
@@ -293,53 +295,53 @@ model Sales {
 }
 
 model SupplierPayments {
-  Id               String    @id(map: "PK_SupplierPayments") @db.Uuid
+  Id               String     @id(map: "PK_SupplierPayments") @db.Uuid
   PurchaseId       String?    @db.Uuid
-  SupplierId       String?   @db.Uuid  
-  Amount           Decimal   @db.Decimal
+  SupplierId       String?    @db.Uuid
+  Amount           Decimal    @db.Decimal
   PaymentMethod    String
-  PaidAt           DateTime  @db.Timestamptz(6)
+  PaidAt           DateTime   @db.Timestamptz(6)
   Status           String?
-  CashLedgerPosted Boolean   @default(false)
-  ClearedAt        DateTime? @db.Timestamptz(6)
+  CashLedgerPosted Boolean    @default(false)
+  ClearedAt        DateTime?  @db.Timestamptz(6)
   ChequeNumber     String?
-  ChequeDate       DateTime? @db.Timestamptz(6)
+  ChequeDate       DateTime?  @db.Timestamptz(6)
   Notes            String?
   Purchases        Purchases? @relation(fields: [PurchaseId], references: [Id], onDelete: Cascade, onUpdate: NoAction, map: "FK_SupplierPayments_Purchases_PurchaseId")
   Suppliers        Suppliers? @relation(fields: [SupplierId], references: [Id], onDelete: SetNull, onUpdate: NoAction, map: "FK_SupplierPayments_Suppliers_SupplierId")
 
   @@index([PurchaseId], map: "IX_SupplierPayments_PurchaseId")
-  @@index([SupplierId])                 // ✅ NEW
-  @@index([ChequeNumber])               // ✅ NEW — for fast reference lookups
-  @@index([Status])     
+  @@index([SupplierId]) // ✅ NEW
+  @@index([ChequeNumber]) // ✅ NEW — for fast reference lookups
+  @@index([Status])
 }
 
 model Suppliers {
-  Id        String      @id(map: "PK_Suppliers") @db.Uuid
-  Name      String
-  Phone     String
-  Email     String?
-  Address   String?
-  CreatedAt DateTime    @db.Timestamptz(6)
-  Purchases Purchases[]
-  IsTestSupplier Boolean  @default(false)
-  AdvanceBalance Decimal @default(0.0) @db.Decimal   // ✅ we overpaid; supplier owes us
-  PendingAdvance Decimal @default(0.0) @db.Decimal   // ✅ from pending cheques
-  SupplierPayments SupplierPayments[]                // ✅ relation
+  Id               String             @id(map: "PK_Suppliers") @db.Uuid
+  Name             String
+  Phone            String
+  Email            String?
+  Address          String?
+  CreatedAt        DateTime           @db.Timestamptz(6)
+  Purchases        Purchases[]
+  IsTestSupplier   Boolean            @default(false)
+  AdvanceBalance   Decimal            @default(0.0) @db.Decimal // ✅ we overpaid; supplier owes us
+  PendingAdvance   Decimal            @default(0.0) @db.Decimal // ✅ from pending cheques
+  SupplierPayments SupplierPayments[] // ✅ relation
 }
 
 model Users {
-  Id           String   @id(map: "PK_Users") @db.Uuid
+  Id           String    @id(map: "PK_Users") @db.Uuid
   Username     String
   PasswordHash String
   Role         String
-  IsActive     Boolean  @default(true)
-  CreatedAt    DateTime @db.Timestamptz(6)
-  UpdatedAt    DateTime @updatedAt @db.Timestamptz(6) @default(now())
+  IsActive     Boolean   @default(true)
+  CreatedAt    DateTime  @db.Timestamptz(6)
+  UpdatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
   LastLogin    DateTime? @db.Timestamptz(6)
   FullName     String?
-  Email        String?  @unique
-  Permissions  Json?  
+  Email        String?   @unique
+  Permissions  Json?
 }
 
 model Quotations {

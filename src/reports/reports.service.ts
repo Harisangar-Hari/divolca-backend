@@ -36,6 +36,7 @@ export class ReportsService {
     // ============================
     async getStockInHand() {
         const products = await this.prisma.products.findMany({
+            where: { IsTestProduct: false },
             include: {
                 Categories: true,
                 Brands: true,
