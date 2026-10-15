@@ -786,17 +786,17 @@ export class AuthService {
                 canViewReports: true,
                 canExportReports: true,
 
-                canViewPurchases: false,
+                canViewPurchases: true,
                 canCreatePurchases: false,
                 canEditPurchases: false,
                 canDeletePurchases: false,
 
-                canViewSuppliers: false,
+                canViewSuppliers: true,
                 canCreateSuppliers: false,
                 canEditSuppliers: false,
                 canDeleteSuppliers: false,
 
-                canViewSupplierCheques: false,
+                canViewSupplierCheques: true,
                 canManageSupplierCheques: false,
 
                 canViewExpenses: false,
