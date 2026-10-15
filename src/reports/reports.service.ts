@@ -977,7 +977,11 @@ export class ReportsService {
         const sales = await this.prisma.sales.findMany({
             where: {
                 BalanceAmount: { gt: 0 },
-                Status: { not: 4 }, // exclude cancelled
+                Status: { not: 4 },
+                OR: [
+                    { CustomerId: null },                        // walk-ins
+                    { Customers: { IsTestCustomer: false } },    // real customers
+                ],
             },
             include: {
                 Customers: {
