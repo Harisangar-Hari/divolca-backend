@@ -1,9 +1,10 @@
 //src/cash-dashboard/cash-dashboard.service.ts
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { BadRequestException } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { ManualCashDto } from './dto/manual-cash.dto';
+import { CreateManualCashEntryDto } from './dto/manual-cash-entry.dto';
 
 @Injectable()
 export class CashDashboardService {
@@ -140,5 +141,142 @@ export class CashDashboardService {
         return {
             message: 'Manual cash entry added successfully',
         };
+    }
+
+
+    // ============================================================
+    // MANUAL CASH ENTRIES (dedicated table, independent of sales)
+    // ============================================================
+    async createManualCashEntry(dto: CreateManualCashEntryDto) {
+        if (dto.amount <= 0) {
+            throw new BadRequestException('Amount must be greater than zero');
+        }
+
+        const entry = await this.prisma.manualCashEntries.create({
+            data: {
+                Id: crypto.randomUUID(),
+                Date: new Date(),
+                Type: dto.type,
+                Amount: dto.amount,
+                Category: dto.category,
+                Description: dto.description,
+            },
+        });
+
+        return {
+            message: 'Manual cash entry added successfully',
+            entry: {
+                id: entry.Id,
+                date: entry.Date,
+                type: entry.Type,
+                amount: Number(entry.Amount),
+                category: entry.Category,
+                description: entry.Description,
+            },
+        };
+    }
+
+    async getManualCashEntries(filters?: {
+        type?: 'IN' | 'OUT';
+        category?: string;
+        startDate?: string;
+        endDate?: string;
+    }) {
+        const where: any = {};
+
+        if (filters?.type) {
+            where.Type = filters.type;
+        }
+
+        if (filters?.category) {
+            where.Category = filters.category;
+        }
+
+        if (filters?.startDate || filters?.endDate) {
+            where.Date = {};
+            if (filters.startDate) {
+                where.Date.gte = new Date(filters.startDate);
+            }
+            if (filters.endDate) {
+                const end = new Date(filters.endDate);
+                end.setUTCDate(end.getUTCDate() + 1);
+                where.Date.lt = end;
+            }
+        }
+
+        // Fetch ascending so running balance is correct
+        const entries = await this.prisma.manualCashEntries.findMany({
+            where,
+            orderBy: { Date: 'asc' },
+        });
+
+        // Compute running balance chronologically
+        let running = 0;
+        const withRunning = entries.map((e) => {
+            const amount = Number(e.Amount);
+            running += e.Type === 'IN' ? amount : -amount;
+
+            return {
+                id: e.Id,
+                date: e.Date,
+                type: e.Type,
+                amount,
+                category: e.Category,
+                description: e.Description,
+                runningBalance: running,
+            };
+        });
+
+        // Display newest first (running balance already baked in)
+        const displayed = [...withRunning].reverse();
+
+        // Filtered totals
+        const filteredIn = entries
+            .filter((e) => e.Type === 'IN')
+            .reduce((s, e) => s + Number(e.Amount), 0);
+
+        const filteredOut = entries
+            .filter((e) => e.Type === 'OUT')
+            .reduce((s, e) => s + Number(e.Amount), 0);
+
+        // All-time totals (independent of filters) — the true balance
+        const allTime = await this.prisma.manualCashEntries.findMany({
+            select: { Type: true, Amount: true },
+        });
+
+        const allTimeIn = allTime
+            .filter((e) => e.Type === 'IN')
+            .reduce((s, e) => s + Number(e.Amount), 0);
+
+        const allTimeOut = allTime
+            .filter((e) => e.Type === 'OUT')
+            .reduce((s, e) => s + Number(e.Amount), 0);
+
+        return {
+            entries: displayed,
+            totals: {
+                filteredIn,
+                filteredOut,
+                filteredBalance: filteredIn - filteredOut,
+                allTimeIn,
+                allTimeOut,
+                allTimeBalance: allTimeIn - allTimeOut,
+                count: entries.length,
+            },
+        };
+    }
+
+    async deleteManualCashEntry(id: string) {
+        const entry = await this.prisma.manualCashEntries.findUnique({
+            where: { Id: id },
+        });
+
+        if (!entry) {
+            throw new NotFoundException('Entry not found');
+        }
+
+        await this.prisma.manualCashEntries.delete({ where: { Id: id } });
+
+        return { message: 'Entry deleted successfully' };
     }
 }

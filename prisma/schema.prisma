@@ -390,6 +390,20 @@ model QuotationItems {
   @@index([ProductId], map: "IX_QuotationItems_ProductId")
 }
 
+model ManualCashEntries {
+  Id          String   @id(map: "PK_ManualCashEntries") @db.Uuid
+  Date        DateTime @db.Timestamptz(6)
+  Type        String   // 'IN' | 'OUT'
+  Amount      Decimal  @db.Decimal
+  Category    String
+  Description String
+  CreatedAt   DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([Date], map: "IX_ManualCashEntries_Date")
+  @@index([Type], map: "IX_ManualCashEntries_Type")
+  @@index([Category], map: "IX_ManualCashEntries_Category")
+}
+
 model EFMigrationsHistory {
   MigrationId    String @id(map: "PK___EFMigrationsHistory") @db.VarChar(150)
   ProductVersion String @db.VarChar(32)
