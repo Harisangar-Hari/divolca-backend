@@ -920,6 +920,7 @@ export class ReportsService {
                 CustomerName: customer.Name,
                 CustomerPhone: customer.Phone,
                 CustomerEmail: customer.Email,
+                CustomerAddress: customer.Address || '',
                 CustomerType: customer.CustomerType,
                 CreditLimit: Number(customer.CreditLimit || 0),
                 CreditBalance: Number(customer.CreditBalance || 0),
@@ -990,6 +991,7 @@ export class ReportsService {
                         Id: true,
                         Name: true,
                         Phone: true,
+                        Address: true,
                         CustomerType: true,
                     },
                 },
@@ -1021,6 +1023,7 @@ export class ReportsService {
                 CustomerId: sale.CustomerId,
                 CustomerName: sale.Customers?.Name || 'Walk-in Customer',
                 CustomerPhone: sale.Customers?.Phone || '',
+                CustomerAddress: sale.Customers?.Address || '',
                 CustomerType: sale.Customers?.CustomerType || 'RETAIL',
 
                 PaymentMode: sale.paymentMode || 'cash',
