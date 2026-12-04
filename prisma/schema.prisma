@@ -316,6 +316,25 @@ model SupplierPayments {
   @@index([Status])
 }
 
+/// Cheques removed from the credit/supplier cheque reports with a reason.
+/// Payment rows are never deleted: this only hides them from the reports.
+model ChequeReportExclusions {
+  Id           String   @id(map: "PK_ChequeReportExclusions") @db.Uuid
+  ReportType   String // 'credit' | 'supplier'
+  ChequeKey    String // report row key: number|party|date|status family
+  ChequeNumber String
+  PartyName    String
+  ChequeDate   DateTime @db.Timestamptz(6)
+  Amount       Decimal  @db.Decimal
+  Status       String
+  Reason       String
+  ExcludedBy   String?
+  ExcludedAt   DateTime @default(now()) @db.Timestamptz(6)
+
+  @@unique([ReportType, ChequeKey], map: "UQ_ChequeReportExclusions_ReportType_ChequeKey")
+  @@index([ReportType], map: "IX_ChequeReportExclusions_ReportType")
+}
+
 model Suppliers {
   Id               String             @id(map: "PK_Suppliers") @db.Uuid
   Name             String

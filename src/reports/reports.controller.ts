@@ -10,8 +10,10 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { ReportsService } from './reports.service';
+import type { ChequeExclusionInput } from './reports.service';
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import { Permissions } from '../auth/decorators/permissions.decorator';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 
 interface PDFResult {
     buffer: Buffer;
@@ -190,6 +192,87 @@ export class ReportsController {
     // ============================
     // OUTSTANDING INVOICES (flat list)
     // ============================
+    // ============================
+    // CHEQUE REPORTS
+    // ============================
+    @Get('credit-cheques')
+    @Permissions('canViewReports')
+    @ApiOperation({ summary: 'Get credit customer cheque report' })
+    @ApiQuery({ name: 'startDate', required: false })
+    @ApiQuery({ name: 'endDate', required: false })
+    @ApiQuery({ name: 'month', required: false, description: 'YYYY-MM' })
+    @ApiQuery({ name: 'status', required: false })
+    @ApiQuery({ name: 'search', required: false })
+    async getCreditChequeReport(
+        @Query('startDate') startDate?: string,
+        @Query('endDate') endDate?: string,
+        @Query('month') month?: string,
+        @Query('status') status?: string,
+        @Query('search') search?: string,
+    ) {
+        return this.reportsService.getCreditChequeReport({
+            startDate: startDate ? new Date(startDate) : undefined,
+            endDate: endDate ? new Date(endDate) : undefined,
+            month,
+            status,
+            search,
+        });
+    }
+
+    @Get('supplier-cheques')
+    @Permissions('canViewReports')
+    @ApiOperation({ summary: 'Get supplier cheque report' })
+    @ApiQuery({ name: 'startDate', required: false })
+    @ApiQuery({ name: 'endDate', required: false })
+    @ApiQuery({ name: 'month', required: false, description: 'YYYY-MM' })
+    @ApiQuery({ name: 'status', required: false })
+    @ApiQuery({ name: 'search', required: false })
+    async getSupplierChequeReport(
+        @Query('startDate') startDate?: string,
+        @Query('endDate') endDate?: string,
+        @Query('month') month?: string,
+        @Query('status') status?: string,
+        @Query('search') search?: string,
+    ) {
+        return this.reportsService.getSupplierChequeReport({
+            startDate: startDate ? new Date(startDate) : undefined,
+            endDate: endDate ? new Date(endDate) : undefined,
+            month,
+            status,
+            search,
+        });
+    }
+
+    @Post('credit-cheques/remove')
+    @Permissions('canViewReports')
+    @ApiOperation({
+        summary: 'Remove a cleared/bounced credit cheque from the report (reason required)',
+        description:
+            'Hides the cheque from the report only. The payment, sale and purchase records are not changed.',
+    })
+    @HttpCode(HttpStatus.OK)
+    async removeCreditCheque(
+        @Body() body: ChequeExclusionInput,
+        @CurrentUser() user: { Name?: string; Email?: string; Id?: string },
+    ) {
+        return this.reportsService.excludeChequeReportRow('credit', body, user);
+    }
+
+    @Post('supplier-cheques/remove')
+    @Permissions('canViewReports')
+    @ApiOperation({
+        summary: 'Remove a cleared/bounced supplier cheque from the report (reason required)',
+        description:
+            'Hides the cheque from the report only. The payment, purchase and sale records are not changed.',
+    })
+    @HttpCode(HttpStatus.OK)
+    async removeSupplierCheque(
+        @Body() body: ChequeExclusionInput,
+        @CurrentUser() user: { Name?: string; Email?: string; Id?: string },
+    ) {
+        return this.reportsService.excludeChequeReportRow('supplier', body, user);
+    }
+
     @Get('outstanding-invoices')
     @Permissions('canViewReports')
     @ApiOperation({ summary: 'Get all unpaid invoices (flat list)' })

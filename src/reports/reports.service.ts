@@ -2,6 +2,7 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import * as XLSX from 'xlsx';
 import PDFDocument from 'pdfkit';
 
@@ -25,6 +26,23 @@ interface PDFResult {
     filename: string;
     contentType: string;
 }
+
+interface ChequeReportFilters {
+    startDate?: Date;
+    endDate?: Date;
+    month?: string; // YYYY-MM
+    status?: string;
+    search?: string;
+}
+
+/** Cheque removed from a report, so test/mistaken cheques can be hidden. */
+export interface ChequeExclusionInput {
+    /** Row key from the report (ChequeReportRow.Id) */
+    key?: string;
+    reason?: string;
+}
+
+export type ChequeReportType = 'credit' | 'supplier';
 
 
 @Injectable()
@@ -1053,6 +1071,591 @@ export class ReportsService {
             count: rows.length,
             rows,
             totals,
+        };
+    }
+
+    // ============================
+    // CHEQUE REPORTS
+    // (customer credit cheques / supplier cheques)
+    // ============================
+    private buildChequeDateRange(filters: ChequeReportFilters) {
+        const range: Prisma.DateTimeFilter = {};
+
+        if (filters.month) {
+            const [year, month] = filters.month.split('-').map((value) => parseInt(value, 10));
+            if (year && month) {
+                range.gte = new Date(Date.UTC(year, month - 1, 1));
+                range.lt = new Date(Date.UTC(year, month, 1));
+                return range;
+            }
+        }
+
+        if (filters.startDate) {
+            range.gte = filters.startDate;
+        }
+
+        if (filters.endDate) {
+            // endDate is a plain date -> include the whole day
+            const end = new Date(filters.endDate);
+            end.setUTCDate(end.getUTCDate() + 1);
+            range.lt = end;
+        }
+
+        return range;
+    }
+
+    private normalizeChequeStatus(status: string | null | undefined, fallback = 'cleared') {
+        const value = (status || fallback).toString().trim().toLowerCase();
+        if (value.startsWith('pend')) return 'pending';
+        if (value.startsWith('bounc') || value.startsWith('cancel')) return 'bounced';
+        if (value.startsWith('clear') || value.startsWith('paid')) return 'cleared';
+        return value || fallback;
+    }
+
+    /**
+     * One cheque can be split across several payment rows, and some legacy
+     * rows lost their party id. Remember any party name seen for the same
+     * cheque number + date so those rows can still show the real party.
+     */
+    private buildChequePartyLookup(
+        rows: Array<{
+            ChequeNumber: string | null;
+            ChequeDate: Date | null;
+            PartyName: string | null;
+            PartyPhone: string | null;
+        }>,
+    ) {
+        const dayKey = (value: Date | null) =>
+            value ? new Date(value).toISOString().slice(0, 10) : '';
+        const lookup = new Map<string, { Name: string; Phone: string }>();
+
+        for (const row of rows) {
+            const number = (row.ChequeNumber || '').trim().toUpperCase();
+            const name = (row.PartyName || '').trim();
+            if (!number || !name) continue;
+
+            const key = `${number}|${dayKey(row.ChequeDate)}`;
+            if (!lookup.has(key)) {
+                lookup.set(key, { Name: name, Phone: row.PartyPhone || '' });
+            }
+        }
+
+        return (chequeNumber: string | null, chequeDate: Date | null) => {
+            const number = (chequeNumber || '').trim().toUpperCase();
+            if (!number) return null;
+            return lookup.get(`${number}|${dayKey(chequeDate)}`) || null;
+        };
+    }
+
+    private groupChequePayments(
+        payments: Array<{
+            Id: string;
+            ChequeNumber: string | null;
+            ChequeDate: Date | null;
+            PaidAt: Date;
+            Amount: any;
+            Status: string;
+            /** Sale/purchase the row was recorded against (re-entry detection) */
+            SourceId?: string | null;
+            PartyId: string | null;
+            PartyName: string;
+            PartyPhone: string;
+        }>,
+        statusFilter?: string,
+        /** Cheque keys hidden from the report (removed with a reason) */
+        excludedKeys?: Set<string>,
+    ) {
+        // Fixed timezone so "date" and "month" match what the shop sees
+        const dateFormatter = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Colombo',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        });
+
+        // worst status wins: pending > bounced > cleared
+        const statusRank = (status: string) => {
+            const index = ['pending', 'bounced', 'cleared'].indexOf(status);
+            return index === -1 ? 99 : index;
+        };
+
+        interface Group {
+            Id: string;
+            ChequeNumber: string;
+            ChequeDate: string;
+            Month: string;
+            PartyId: string | null;
+            PartyName: string;
+            PartyPhone: string;
+            Amount: number;
+            Status: string;
+            PaymentCount: number;
+        }
+
+        interface Entry {
+            RawNumber: string;
+            NumberKey: string;
+            PartyKey: string;
+            ChequeDate: string;
+            PartyId: string | null;
+            PartyName: string;
+            PartyPhone: string;
+            Amount: number;
+            Status: string;
+            SourceId: string | null;
+            PaidAt: number;
+        }
+
+        // Cheque numbers are typed by hand, so one cheque can be stored as
+        // "00403", "000403" or "000403 ". Compare them with spaces, case and
+        // leading zeros ignored, otherwise the same cheque shows up twice with
+        // different statuses.
+        const normalizeNumber = (value: string | null) =>
+            (value || '')
+                .replace(/\s+/g, '')
+                .toUpperCase()
+                .replace(/^0+(?=\d)/, '');
+
+        const entries: Entry[] = [];
+
+        for (const payment of payments) {
+            const effectiveDate = payment.ChequeDate || payment.PaidAt;
+            const dayKey = dateFormatter.format(new Date(effectiveDate));
+
+            entries.push({
+                RawNumber: payment.ChequeNumber || '-',
+                NumberKey: normalizeNumber(payment.ChequeNumber),
+                PartyKey: payment.PartyId || payment.PartyName,
+                ChequeDate: dayKey,
+                PartyId: payment.PartyId,
+                PartyName: payment.PartyName,
+                PartyPhone: payment.PartyPhone,
+                Amount: Number(payment.Amount || 0),
+                Status: payment.Status,
+                SourceId: payment.SourceId || null,
+                PaidAt: new Date(payment.PaidAt).getTime(),
+            });
+        }
+
+        // A bounced row is only a duplicate of a live payment when the exact
+        // same amount was re-entered against the same invoice/purchase (the
+        // cheque was re-recorded after bouncing). Every other bounced row is a
+        // separate bounced cheque and must stay in the report.
+        const activeSignatures = new Map<string, Set<string>>();
+        const signature = (entry: Entry) =>
+            `${entry.SourceId || ''}|${entry.Amount.toFixed(2)}`;
+
+        for (const entry of entries) {
+            if (entry.Status === 'bounced') continue;
+            const key = `${entry.NumberKey}|${entry.PartyKey}`;
+            const set = activeSignatures.get(key) || new Set<string>();
+            set.add(signature(entry));
+            activeSignatures.set(key, set);
+        }
+
+        // One cheque can span several payment rows (several invoices), but a
+        // bounced attempt and a live attempt are reported separately so the
+        // bounced money is never hidden.
+        const buckets = new Map<string, Entry[]>();
+
+        for (const entry of entries) {
+            if (entry.Status === 'bounced') {
+                const reEntered = activeSignatures
+                    .get(`${entry.NumberKey}|${entry.PartyKey}`)
+                    ?.has(signature(entry));
+                if (reEntered) continue;
+            }
+
+            const key = `${entry.NumberKey}|${entry.PartyKey}|${entry.ChequeDate}|${
+                entry.Status === 'bounced' ? 'bounced' : 'live'
+            }`;
+
+            const bucket = buckets.get(key);
+            if (bucket) bucket.push(entry);
+            else buckets.set(key, [entry]);
+        }
+
+        const groups: Group[] = [];
+
+        const addGroup = (id: string, rows: Entry[], dayKey: string) => {
+            const latest = rows.reduce((a, b) =>
+                a.ChequeDate > b.ChequeDate ||
+                    (a.ChequeDate === b.ChequeDate && a.PaidAt >= b.PaidAt)
+                    ? a
+                    : b,
+            );
+
+            const group: Group = {
+                Id: id,
+                ChequeNumber: latest.RawNumber,
+                ChequeDate: dayKey,
+                Month: dayKey.slice(0, 7),
+                PartyId: latest.PartyId,
+                PartyName: latest.PartyName,
+                PartyPhone: latest.PartyPhone,
+                Amount: 0,
+                Status: rows[0].Status,
+                PaymentCount: 0,
+            };
+
+            for (const entry of rows) {
+                group.Amount += entry.Amount;
+                group.PaymentCount += 1;
+                if (statusRank(entry.Status) < statusRank(group.Status)) {
+                    group.Status = entry.Status;
+                }
+            }
+
+            groups.push(group);
+        };
+
+        for (const [bucketKey, bucket] of buckets) {
+            addGroup(bucketKey, bucket, bucket[0].ChequeDate);
+        }
+
+        const wantedStatus = (statusFilter || '').trim().toLowerCase();
+
+        const allRows = groups
+            .map((group) => ({ ...group, Amount: Number(group.Amount.toFixed(2)) }))
+            .sort((a, b) => {
+                if (a.ChequeDate !== b.ChequeDate) return a.ChequeDate < b.ChequeDate ? 1 : -1;
+                return a.ChequeNumber.localeCompare(b.ChequeNumber);
+            });
+
+        // Cheques removed from the report are hidden here only — their payment
+        // rows, sales and purchases are left untouched.
+        const visibleRows =
+            excludedKeys && excludedKeys.size > 0
+                ? allRows.filter((row) => !excludedKeys.has(row.Id))
+                : allRows;
+
+        // Filter on the merged cheque status, never on the raw rows: filtering
+        // rows first made a re-entered cheque show under both pending and bounced.
+        const rows = wantedStatus
+            ? visibleRows.filter((row) => row.Status === wantedStatus)
+            : visibleRows;
+
+        const totals = rows.reduce(
+            (acc, row) => {
+                acc.TotalAmount += row.Amount;
+                if (row.Status === 'pending') acc.PendingAmount += row.Amount;
+                if (row.Status === 'cleared') acc.ClearedAmount += row.Amount;
+                if (row.Status === 'bounced') acc.BouncedAmount += row.Amount;
+                acc.CountByStatus[row.Status] = (acc.CountByStatus[row.Status] || 0) + 1;
+                return acc;
+            },
+            {
+                TotalCheques: rows.length,
+                TotalAmount: 0,
+                PendingAmount: 0,
+                ClearedAmount: 0,
+                BouncedAmount: 0,
+                CountByStatus: {} as Record<string, number>,
+            },
+        );
+
+        return {
+            generatedAt: new Date(),
+            count: rows.length,
+            rows,
+            totals: {
+                ...totals,
+                TotalAmount: Number(totals.TotalAmount.toFixed(2)),
+                PendingAmount: Number(totals.PendingAmount.toFixed(2)),
+                ClearedAmount: Number(totals.ClearedAmount.toFixed(2)),
+                BouncedAmount: Number(totals.BouncedAmount.toFixed(2)),
+            },
+        };
+    }
+
+    // ============================
+    // CREDIT CUSTOMER CHEQUE REPORT
+    // ============================
+    async getCreditChequeReport(filters: ChequeReportFilters) {
+        const dateRange = this.buildChequeDateRange(filters);
+
+        const conditions: Prisma.CreditPaymentsWhereInput[] = [
+            { PaymentMethod: { in: ['cheque', 'Cheque', 'CHEQUE'] } },
+            // Only cheques that belong to a real customer. This drops test
+            // customers (including legacy rows whose customer is only on the
+            // sale) and walk-in advance rows that have neither a customer nor
+            // a sale, so they cannot be reported under any party.
+            {
+                OR: [
+                    { Customers: { IsTestCustomer: false } },
+                    {
+                        CustomerId: null,
+                        Sales: { Customers: { IsTestCustomer: false } },
+                    },
+                ],
+            },
+        ];
+
+        if (dateRange.gte || dateRange.lt) {
+            conditions.push({
+                OR: [{ ChequeDate: dateRange }, { ChequeDate: null, PaidAt: dateRange }],
+            });
+        }
+
+        if (filters.search) {
+            conditions.push({
+                OR: [
+                    { Reference: { contains: filters.search, mode: 'insensitive' } },
+                    { Customers: { Name: { contains: filters.search, mode: 'insensitive' } } },
+                    // legacy rows may only be linked through the sale
+                    {
+                        Sales: {
+                            Customers: {
+                                Name: { contains: filters.search, mode: 'insensitive' },
+                            },
+                        },
+                    },
+                ],
+            });
+        }
+
+        const payments = await this.prisma.creditPayments.findMany({
+            where: { AND: conditions },
+            include: {
+                Customers: { select: { Id: true, Name: true, Phone: true } },
+                Sales: {
+                    select: {
+                        CustomerId: true,
+                        Customers: { select: { Id: true, Name: true, Phone: true } },
+                    },
+                },
+            },
+        });
+
+        // Some older cheque rows have no CustomerId but still belong to a sale
+        // whose customer is known. Resolve that first, then fall back to a
+        // sibling row of the same cheque (one cheque can span several rows).
+        const nameByCheque = this.buildChequePartyLookup(
+            payments.map((payment) => ({
+                ChequeNumber: payment.Reference,
+                ChequeDate: payment.ChequeDate,
+                PartyName: payment.Customers?.Name || payment.Sales?.Customers?.Name || null,
+                PartyPhone:
+                    payment.Customers?.Phone || payment.Sales?.Customers?.Phone || null,
+            })),
+        );
+
+        return this.groupChequePayments(
+            payments.map((payment) => {
+                const relatedCustomer =
+                    payment.Customers || payment.Sales?.Customers || null;
+                const fallback = nameByCheque(
+                    payment.Reference,
+                    payment.ChequeDate,
+                );
+
+                return {
+                    Id: payment.Id,
+                    ChequeNumber: payment.Reference,
+                    ChequeDate: payment.ChequeDate,
+                    PaidAt: payment.PaidAt,
+                    Amount: payment.Amount,
+                    Status: this.normalizeChequeStatus(payment.Status),
+                    SourceId: payment.SaleId || null,
+                    PartyId: payment.CustomerId || payment.Sales?.CustomerId || null,
+                    PartyName:
+                        relatedCustomer?.Name ||
+                        fallback?.Name ||
+                        'Unknown Customer',
+                    PartyPhone: relatedCustomer?.Phone || fallback?.Phone || '',
+                };
+            }),
+            filters.status,
+            await this.getChequeReportExclusions('credit'),
+        );
+    }
+
+    // ============================
+    // SUPPLIER CHEQUE REPORT
+    // ============================
+    async getSupplierChequeReport(filters: ChequeReportFilters) {
+        const dateRange = this.buildChequeDateRange(filters);
+
+        const conditions: Prisma.SupplierPaymentsWhereInput[] = [
+            { PaymentMethod: { in: ['Cheque', 'cheque', 'CHEQUE'] } },
+            // keep advance cheques (no supplier) but drop test suppliers,
+            // including legacy rows whose supplier is only on the purchase
+            {
+                OR: [
+                    { Suppliers: { IsTestSupplier: false } },
+                    { SupplierId: null, PurchaseId: null },
+                    {
+                        SupplierId: null,
+                        Purchases: { Suppliers: { IsTestSupplier: false } },
+                    },
+                ],
+            },
+        ];
+
+        if (dateRange.gte || dateRange.lt) {
+            conditions.push({
+                OR: [{ ChequeDate: dateRange }, { ChequeDate: null, PaidAt: dateRange }],
+            });
+        }
+
+        if (filters.search) {
+            conditions.push({
+                OR: [
+                    { ChequeNumber: { contains: filters.search, mode: 'insensitive' } },
+                    { Suppliers: { Name: { contains: filters.search, mode: 'insensitive' } } },
+                    // legacy rows may only be linked through the purchase
+                    {
+                        Purchases: {
+                            Suppliers: {
+                                Name: { contains: filters.search, mode: 'insensitive' },
+                            },
+                        },
+                    },
+                ],
+            });
+        }
+
+        const payments = await this.prisma.supplierPayments.findMany({
+            where: { AND: conditions },
+            include: {
+                Suppliers: { select: { Id: true, Name: true, Phone: true } },
+                Purchases: {
+                    select: {
+                        SupplierId: true,
+                        Suppliers: { select: { Id: true, Name: true, Phone: true } },
+                    },
+                },
+            },
+        });
+
+        const nameByCheque = this.buildChequePartyLookup(
+            payments.map((payment) => ({
+                ChequeNumber: payment.ChequeNumber,
+                ChequeDate: payment.ChequeDate,
+                PartyName:
+                    payment.Suppliers?.Name || payment.Purchases?.Suppliers?.Name || null,
+                PartyPhone:
+                    payment.Suppliers?.Phone || payment.Purchases?.Suppliers?.Phone || null,
+            })),
+        );
+
+        return this.groupChequePayments(
+            payments.map((payment) => {
+                const relatedSupplier =
+                    payment.Suppliers || payment.Purchases?.Suppliers || null;
+                const fallback = nameByCheque(
+                    payment.ChequeNumber,
+                    payment.ChequeDate,
+                );
+
+                return {
+                    Id: payment.Id,
+                    ChequeNumber: payment.ChequeNumber,
+                    ChequeDate: payment.ChequeDate,
+                    PaidAt: payment.PaidAt,
+                    Amount: payment.Amount,
+                    Status: this.normalizeChequeStatus(payment.Status),
+                    SourceId: payment.PurchaseId || null,
+                    PartyId: payment.SupplierId || payment.Purchases?.SupplierId || null,
+                    PartyName:
+                        relatedSupplier?.Name ||
+                        fallback?.Name ||
+                        'Unknown Supplier',
+                    PartyPhone: relatedSupplier?.Phone || fallback?.Phone || '',
+                };
+            }),
+            filters.status,
+            await this.getChequeReportExclusions('supplier'),
+        );
+    }
+
+    // ============================
+    // REMOVE A CHEQUE FROM A REPORT
+    // ============================
+    private async getChequeReportExclusions(reportType: ChequeReportType) {
+        const rows = await this.prisma.chequeReportExclusions.findMany({
+            where: { ReportType: reportType },
+            select: { ChequeKey: true },
+        });
+
+        return new Set(rows.map((row) => row.ChequeKey));
+    }
+
+    /**
+     * Hides one cleared/bounced cheque from the cheque report, recording who
+     * removed it and why. Nothing is deleted: the underlying payment, sale and
+     * purchase records stay exactly as they are, so balances and totals of
+     * other transactions are unaffected.
+     */
+    async excludeChequeReportRow(
+        reportType: ChequeReportType,
+        input: ChequeExclusionInput,
+        user?: { Name?: string; Email?: string; Id?: string },
+    ) {
+        const key = (input?.key || '').trim();
+        const reason = (input?.reason || '').trim();
+
+        if (!key) {
+            throw new BadRequestException('Cheque reference is required.');
+        }
+        if (reason.length < 3) {
+            throw new BadRequestException('Please give a reason for removing this cheque.');
+        }
+
+        // Re-read the report so only cheques that are really there, and are
+        // cleared or bounced, can be removed.
+        const report =
+            reportType === 'credit'
+                ? await this.getCreditChequeReport({})
+                : await this.getSupplierChequeReport({});
+
+        const row = report.rows.find((item) => item.Id === key);
+
+        if (!row) {
+            throw new BadRequestException(
+                'That cheque is no longer in the report. Refresh the report and try again.',
+            );
+        }
+        if (row.Status !== 'cleared' && row.Status !== 'bounced') {
+            throw new BadRequestException(
+                'Only cleared or bounced cheques can be removed from the report.',
+            );
+        }
+
+        const data = {
+            ChequeNumber: row.ChequeNumber,
+            PartyName: row.PartyName,
+            ChequeDate: new Date(`${row.ChequeDate}T00:00:00.000Z`),
+            Amount: new Prisma.Decimal(row.Amount),
+            Status: row.Status,
+            Reason: reason,
+            ExcludedBy: user?.Name || user?.Email || null,
+        };
+
+        await this.prisma.chequeReportExclusions.upsert({
+            where: {
+                ReportType_ChequeKey: { ReportType: reportType, ChequeKey: key },
+            },
+            create: {
+                Id: randomUUID(),
+                ReportType: reportType,
+                ChequeKey: key,
+                ...data,
+            },
+            update: { ...data, ExcludedAt: new Date() },
+        });
+
+        return {
+            success: true,
+            message: 'Cheque removed from the report. Sales and payments are unchanged.',
+            removed: {
+                ChequeNumber: row.ChequeNumber,
+                PartyName: row.PartyName,
+                ChequeDate: row.ChequeDate,
+                Amount: row.Amount,
+                Status: row.Status,
+                Reason: reason,
+            },
         };
     }
 }

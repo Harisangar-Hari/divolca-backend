@@ -274,6 +274,7 @@ export class ChequeDashboardService {
             Amount: x.Amount,
             ChequeNumber: x.ChequeNumber,
             ChequeDate: x.ChequeDate,
+            PaidAt: x.PaidAt,
             daysLeft: x.ChequeDate
                 ? Math.ceil(
                     (x.ChequeDate.getTime() - start.getTime()) /
@@ -321,6 +322,7 @@ export class ChequeDashboardService {
             Amount: x.Amount,
             ChequeNumber: x.ChequeNumber,
             ChequeDate: x.ChequeDate,
+            PaidAt: x.PaidAt,
         }));
     }
 
@@ -378,6 +380,7 @@ export class ChequeDashboardService {
             Amount: x.Amount,
             ChequeNumber: x.ChequeNumber,
             ChequeDate: x.ChequeDate,
+            PaidAt: x.PaidAt,
             supplier:
                 x.Suppliers?.Name ||
                 x.Purchases?.Suppliers?.Name ||
@@ -393,6 +396,7 @@ export class ChequeDashboardService {
             ClearedAt: x.ClearedAt,
             ChequeNumber: x.ChequeNumber,
             ChequeDate: x.ChequeDate,
+            PaidAt: x.PaidAt,
             supplier:
                 x.Suppliers?.Name ||
                 x.Purchases?.Suppliers?.Name ||
@@ -408,6 +412,7 @@ export class ChequeDashboardService {
             ChequeNumber: x.ChequeNumber,
             ChequeDate: x.ChequeDate,
             ClearedAt: x.ClearedAt,
+            PaidAt: x.PaidAt,
             Notes: x.Notes,
             supplier: x.Purchases.Suppliers.Name,
             invoice: x.Purchases.InvoiceNumber,
