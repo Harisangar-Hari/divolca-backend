@@ -447,10 +447,7 @@ export class SalesService {
                     select: { Amount: true, Reference: true },
                 },
                 CreditPayments: {
-                    select: { Amount: true },
-                },
-                SaleReturns: {
-                    select: { ReturnAmount: true },
+                    select: { Amount: true, Reference: true, Status: true },
                 },
             },
         });
@@ -458,27 +455,47 @@ export class SalesService {
         let total = 0;
 
         for (const s of others) {
-            // Credit payments are stored in both SalePayments (Reference
-            // 'Credit payment') and CreditPayments. Count them once only.
-            const salePayments = s.SalePayments
-                .filter((p) => (p.Reference || '') !== 'Credit payment')
-                .reduce((sum, p) => sum + Number(p.Amount || 0), 0);
+            // Every credit payment is written twice: once in CreditPayments and
+            // once in SalePayments. Cheques are copied to SalePayments when they
+            // clear, and cash credit payments carry Reference 'Credit payment'.
+            // Count each payment once, from CreditPayments.
+            const creditRows = s.CreditPayments.filter(
+                (p) => p.Status !== 'bounced'
+            );
 
-            const creditPayments = s.CreditPayments.reduce(
+            // Sale payments that still have no matching credit payment row
+            // (the money paid at the counter when the invoice was made).
+            const unmatched = creditRows.map(
+                (p) =>
+                    `${Math.round(Number(p.Amount || 0) * 100)}|${
+                        p.Reference || ''
+                    }`
+            );
+
+            let salePayments = 0;
+            for (const p of s.SalePayments) {
+                const amount = Math.round(Number(p.Amount || 0) * 100);
+                const reference = p.Reference || '';
+                if (reference === 'Credit payment') continue;
+                const key = `${amount}|${reference}`;
+                const match = unmatched.indexOf(key);
+                if (match >= 0) {
+                    unmatched.splice(match, 1);
+                    continue;
+                }
+                salePayments += Number(p.Amount || 0);
+            }
+
+            const creditPayments = creditRows.reduce(
                 (sum, p) => sum + Number(p.Amount || 0),
                 0
             );
 
-            const returns = s.SaleReturns.reduce(
-                (sum, r) => sum + Number(r.ReturnAmount || 0),
-                0
-            );
-
+            // TotalAmount is already the amount after returns: the return code
+            // removes the returned lines and recalculates it. Do not subtract
+            // SaleReturns here, or the return is counted twice.
             const unpaid =
-                Number(s.TotalAmount || 0) -
-                salePayments -
-                creditPayments -
-                returns;
+                Number(s.TotalAmount || 0) - salePayments - creditPayments;
 
             if (unpaid > 0) total += unpaid;
         }
