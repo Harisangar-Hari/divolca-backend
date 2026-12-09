@@ -412,31 +412,78 @@ export class SalesService {
             ...sale,
             PreviousOutstanding: await this.getPreviousOutstanding(
                 sale.Id,
-                sale.CustomerId
+                sale.CustomerId,
+                sale.CreatedAt
             ),
         };
     }
 
-    // Sum of the customer's other unpaid invoices. Used by the printed invoice
-    // for "Previous Outstanding" so it never depends on a possibly stale
-    // Customers.CreditBalance value.
+    // Sum of the customer's earlier invoices that are still unpaid. Used by the
+    // printed invoice for "Previous Outstanding".
+    // Rules:
+    //  - only invoices created BEFORE this invoice (later invoices are not
+    //    "previous" when an old invoice is reprinted)
+    //  - skip cancelled (4) and fully returned (2) invoices
+    //  - compute the unpaid part from the invoice total minus real payments and
+    //    returns, so a stale BalanceAmount cannot add a paid invoice
     private async getPreviousOutstanding(
         saleId: string,
-        customerId: string | null
+        customerId: string | null,
+        saleCreatedAt: Date
     ): Promise<number> {
         if (!customerId) return 0;
 
-        const other = await this.prisma.sales.aggregate({
+        const others = await this.prisma.sales.findMany({
             where: {
                 CustomerId: customerId,
                 Id: { not: saleId },
-                BalanceAmount: { gt: 0 },
-                Status: { not: 4 },
+                Status: { notIn: [2, 4] },
+                CreatedAt: { lt: saleCreatedAt },
             },
-            _sum: { BalanceAmount: true },
+            select: {
+                TotalAmount: true,
+                SalePayments: {
+                    where: { Status: { not: 'cancelled' } },
+                    select: { Amount: true, Reference: true },
+                },
+                CreditPayments: {
+                    select: { Amount: true },
+                },
+                SaleReturns: {
+                    select: { ReturnAmount: true },
+                },
+            },
         });
 
-        return Number(other._sum.BalanceAmount || 0);
+        let total = 0;
+
+        for (const s of others) {
+            // Credit payments are stored in both SalePayments (Reference
+            // 'Credit payment') and CreditPayments. Count them once only.
+            const salePayments = s.SalePayments
+                .filter((p) => (p.Reference || '') !== 'Credit payment')
+                .reduce((sum, p) => sum + Number(p.Amount || 0), 0);
+
+            const creditPayments = s.CreditPayments.reduce(
+                (sum, p) => sum + Number(p.Amount || 0),
+                0
+            );
+
+            const returns = s.SaleReturns.reduce(
+                (sum, r) => sum + Number(r.ReturnAmount || 0),
+                0
+            );
+
+            const unpaid =
+                Number(s.TotalAmount || 0) -
+                salePayments -
+                creditPayments -
+                returns;
+
+            if (unpaid > 0) total += unpaid;
+        }
+
+        return Math.round(total * 100) / 100;
     }
 
     // ============================
@@ -463,7 +510,8 @@ export class SalesService {
             ...sale,
             PreviousOutstanding: await this.getPreviousOutstanding(
                 sale.Id,
-                sale.CustomerId
+                sale.CustomerId,
+                sale.CreatedAt
             ),
         };
     }
