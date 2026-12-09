@@ -124,9 +124,12 @@ export class AuthController {
 
         res.cookie('refreshToken', result.refreshToken, this.getRefreshCookieOptions());
 
-        // ✅ refreshToken no longer leaves the server in the body
+        // Also return the refresh token in the body. The admin app and the PWA
+        // run on vercel.app and the API runs on onrender.com, so the browser
+        // treats the cookie as third-party and many browsers drop it.
         return {
             accessToken: result.accessToken,
+            refreshToken: result.refreshToken,
             user: result.user,
         };
     }
@@ -136,9 +139,13 @@ export class AuthController {
     @ApiOperation({ summary: 'Refresh access token' })
     async refresh(
         @Req() req: Request,
+        @Body() body: { refreshToken?: string },
         @Res({ passthrough: true }) res: Response,
     ) {
-        const token = req.cookies?.refreshToken;
+        // Accept the token from the body first (works when the app and the API
+        // are on different sites and the browser blocks the cookie),
+        // then fall back to the httpOnly cookie (same-site deployments).
+        const token = body?.refreshToken?.trim() || req.cookies?.refreshToken;
 
         if (!token) {
             throw new UnauthorizedException('No refresh token');
@@ -153,6 +160,7 @@ export class AuthController {
 
         return {
             accessToken: result.accessToken,
+            refreshToken: result.refreshToken,
             user: result.user,
         };
     }
@@ -281,11 +289,17 @@ export class AuthController {
 
 
     private getRefreshCookieOptions() {
-        const isProd = process.env.NODE_ENV === 'production';
+        // Cookies for a cross-site request must be Secure + SameSite=None.
+        // Set COOKIE_CROSS_SITE=true on the server when the apps and the API
+        // are on different sites (for example vercel.app and onrender.com).
+        const crossSite =
+            process.env.COOKIE_CROSS_SITE === 'true' ||
+            process.env.NODE_ENV === 'production';
+
         return {
             httpOnly: true,
-            secure: isProd,
-            sameSite: (isProd ? 'none' : 'lax') as 'none' | 'lax',
+            secure: crossSite,
+            sameSite: (crossSite ? 'none' : 'lax') as 'none' | 'lax',
             maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
             path: '/',
         };

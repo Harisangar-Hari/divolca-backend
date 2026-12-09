@@ -408,7 +408,35 @@ export class SalesService {
             throw new NotFoundException('Sale not found');
         }
 
-        return sale;
+        return {
+            ...sale,
+            PreviousOutstanding: await this.getPreviousOutstanding(
+                sale.Id,
+                sale.CustomerId
+            ),
+        };
+    }
+
+    // Sum of the customer's other unpaid invoices. Used by the printed invoice
+    // for "Previous Outstanding" so it never depends on a possibly stale
+    // Customers.CreditBalance value.
+    private async getPreviousOutstanding(
+        saleId: string,
+        customerId: string | null
+    ): Promise<number> {
+        if (!customerId) return 0;
+
+        const other = await this.prisma.sales.aggregate({
+            where: {
+                CustomerId: customerId,
+                Id: { not: saleId },
+                BalanceAmount: { gt: 0 },
+                Status: { not: 4 },
+            },
+            _sum: { BalanceAmount: true },
+        });
+
+        return Number(other._sum.BalanceAmount || 0);
     }
 
     // ============================
@@ -431,7 +459,13 @@ export class SalesService {
             throw new NotFoundException('Invoice not found');
         }
 
-        return sale;
+        return {
+            ...sale,
+            PreviousOutstanding: await this.getPreviousOutstanding(
+                sale.Id,
+                sale.CustomerId
+            ),
+        };
     }
 
     // ============================
@@ -1514,9 +1548,15 @@ export class SalesService {
                 },
             });
 
-            // ✅ UPDATE CUSTOMER CREDIT BALANCE
+            // ✅ UPDATE CUSTOMER CREDIT BALANCE, LEDGER AND LIFETIME SPEND
             if (updatedSale.CustomerId) {
                 await this.recalculateCustomerBalance(tx, updatedSale.CustomerId);
+                await this.syncCustomerAfterSaleEdit(
+                    tx,
+                    sale,
+                    totalAmount,
+                    balance
+                );
             }
 
             console.log('📝 Invoice Edit Summary:', {
@@ -1826,22 +1866,101 @@ export class SalesService {
             },
         });
 
-        // Update customer credit balance if credit sale
-        if (sale?.CustomerId && sale?.IsCreditSale) {
-            const allSales = await tx.sales.findMany({
-                where: {
-                    CustomerId: sale.CustomerId,
-                    BalanceAmount: { gt: 0 },
-                },
-            });
-            const totalOutstanding = allSales.reduce(
-                (sum, s) => sum + Number(s.BalanceAmount),
-                0
+        // Keep the credit ledger, lifetime spend and credit balance in sync
+        if (sale) {
+            await this.syncCustomerAfterSaleEdit(
+                tx,
+                sale,
+                totalAmount,
+                balance
             );
+
+            if (sale.CustomerId) {
+                await this.recalculateCustomerBalance(tx, sale.CustomerId);
+            }
+        }
+    }
+
+    // After an invoice is edited, the SALE ledger row and Customers.TotalSpent
+    // still hold the values from checkout. Bring them in line with the new
+    // totals so the credit customer screens and the printed invoice agree.
+    private async syncCustomerAfterSaleEdit(
+        tx: any,
+        sale: {
+            Id: string;
+            CustomerId: string | null;
+            TotalAmount: any;
+            Status: number;
+        },
+        newTotal: number,
+        newBalance: number
+    ) {
+        if (!sale.CustomerId) return;
+        if (sale.Status === 4) return; // cancelled invoices keep their reversal entry
+
+        const spendDelta = newTotal - Number(sale.TotalAmount || 0);
+        if (spendDelta !== 0) {
             await tx.customers.update({
                 where: { Id: sale.CustomerId },
+                data: { TotalSpent: { increment: spendDelta } },
+            });
+        }
+
+        // The SALE row carries the outstanding credit of this invoice. Payments,
+        // returns and cheque memos post their own debit/credit rows against the
+        // same sale, so the row has to absorb only the difference and keep the
+        // ledger net equal to the invoice's new balance.
+        const entries = await tx.customerLedgerEntries.findMany({
+            where: { SaleId: sale.Id },
+        });
+
+        const currentNet = entries.reduce(
+            (sum, entry) =>
+                sum + Number(entry.Credit || 0) - Number(entry.Debit || 0),
+            0
+        );
+        const delta = newBalance - currentNet;
+
+        if (Math.abs(delta) < 0.005) return;
+
+        const saleEntry = entries.find((entry) => entry.Type === 'SALE');
+
+        if (saleEntry) {
+            const newSaleCredit = Number(saleEntry.Credit || 0) + delta;
+
+            if (newSaleCredit >= 0) {
+                await tx.customerLedgerEntries.update({
+                    where: { Id: saleEntry.Id },
+                    data: { Credit: newSaleCredit },
+                });
+            } else {
+                // Invoice reduced below what has already been settled
+                await tx.customerLedgerEntries.update({
+                    where: { Id: saleEntry.Id },
+                    data: { Credit: 0 },
+                });
+                await tx.customerLedgerEntries.create({
+                    data: {
+                        Id: randomUUID(),
+                        CustomerId: sale.CustomerId,
+                        SaleId: sale.Id,
+                        Credit: 0,
+                        Debit: Math.abs(newSaleCredit),
+                        Type: 'EDIT_ADJUSTMENT',
+                        CreatedAt: new Date(),
+                    },
+                });
+            }
+        } else {
+            await tx.customerLedgerEntries.create({
                 data: {
-                    CreditBalance: totalOutstanding,
+                    Id: randomUUID(),
+                    CustomerId: sale.CustomerId,
+                    SaleId: sale.Id,
+                    Credit: delta > 0 ? delta : 0,
+                    Debit: delta > 0 ? 0 : Math.abs(delta),
+                    Type: delta > 0 ? 'SALE' : 'EDIT_ADJUSTMENT',
+                    CreatedAt: new Date(),
                 },
             });
         }
