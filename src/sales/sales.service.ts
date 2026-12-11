@@ -1226,6 +1226,17 @@ export class SalesService {
                     throw new BadRequestException('Cannot cancel a returned sale');
                 }
 
+                // 3b. Claim the sale atomically. Two clicks at the same time
+                // must not both reverse the same sale. The row lock makes the
+                // second request wait, then see Status 4 and fail.
+                const claim = await tx.sales.updateMany({
+                    where: { Id: sale.Id, Status: { notIn: [2, 4] } },
+                    data: { Status: 4 },
+                });
+                if (claim.count === 0) {
+                    throw new BadRequestException('Sale is already cancelled');
+                }
+
                 // 4. Restore stock quantities
                 for (const item of sale.SaleItems) {
                     await tx.products.update({
@@ -1253,10 +1264,15 @@ export class SalesService {
                 // 6. Reverse customer ledger entries
                 if (sale.CustomerId) {
 
-                    // Reverse any existing ledger entries for this sale
+                    // Reverse the original ledger entries for this sale only.
+                    // Never reverse a CANCELLATION_REVERSAL row: that would
+                    // swap the balance back and forth on every run.
                     const existingLedgerEntries =
                         await tx.customerLedgerEntries.findMany({
-                            where: { SaleId: sale.Id },
+                            where: {
+                                SaleId: sale.Id,
+                                Type: { not: 'CANCELLATION_REVERSAL' },
+                            },
                         });
 
                     for (const entry of existingLedgerEntries) {
@@ -1291,14 +1307,37 @@ export class SalesService {
                 }
 
                 // 8. Reverse credit payments (if any) — no CreditBalance change here
+                // Skip bounced rows: a bounced cheque was already pulled out
+                // of PaidAmount by the bounce code. Skip non-positive rows and
+                // old cancellation rows, so a second run cannot reverse twice.
                 if (sale.CreditPayments && sale.CreditPayments.length > 0) {
                     for (const payment of sale.CreditPayments) {
+                        const amount = Number(payment.Amount || 0);
+                        if (amount <= 0) continue;
+                        if (payment.Status === 'bounced') continue;
+                        if (payment.PaymentMethod === 'cancellation') continue;
+                        if (
+                            (payment.Reference || '').startsWith(
+                                'Cancellation of'
+                            )
+                        )
+                            continue;
+
                         await tx.creditPayments.create({
                             data: {
                                 Id: randomUUID(),
                                 SaleId: sale.Id,
-                                Amount: -Number(payment.Amount || 0),
+                                CustomerId:
+                                    payment.CustomerId || sale.CustomerId,
+                                Amount: -amount,
                                 PaidAt: new Date(),
+                                // Mark the row as a reversal, not as cash.
+                                // Reports read cash/cheque rows, so this row
+                                // must not look like money received.
+                                PaymentMethod: 'cancellation',
+                                Status: 'cancelled',
+                                Reference: `Cancellation of ${payment.Reference || payment.Id
+                                    }`,
                                 Note: `Cancellation reversal${reason ? `: ${reason}` : ''
                                     }`,
                             },
