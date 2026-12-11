@@ -2597,13 +2597,25 @@ export class SalesService {
     // ============================================================
     // ✅ BOUNCE ALL ROWS FOR A CHEQUE REFERENCE (bulk)
     // ============================================================
-    async bounceCreditChequesByReference(reference: string, reason?: string) {
+    async bounceCreditChequesByReference(
+        reference: string,
+        reason?: string,
+        paymentIds?: string[]
+    ) {
+        // ✅ When the caller sends row ids, act on those rows only.
+        // The same cheque number can have more than one group
+        // (for example bounced rows and pending rows).
+        const idFilter =
+            paymentIds && paymentIds.length > 0
+                ? { Id: { in: paymentIds } }
+                : {};
         return await this.prisma.$transaction(
             async (tx) => {
                 const rows = await tx.creditPayments.findMany({
                     where: {
                         PaymentMethod: 'cheque',
                         Reference: reference,
+                        ...idFilter,
                     },
                     include: { Sales: true },
                 });
@@ -2905,13 +2917,24 @@ export class SalesService {
     // ============================================================
     // ✅ CLEAR ALL ROWS FOR A CHEQUE REFERENCE (bulk)
     // ============================================================
-    async clearCreditChequesByReference(reference: string) {
+    async clearCreditChequesByReference(
+        reference: string,
+        paymentIds?: string[]
+    ) {
+        // ✅ When the caller sends row ids, act on those rows only.
+        // The same cheque number can have more than one group
+        // (for example bounced rows and pending rows).
+        const idFilter =
+            paymentIds && paymentIds.length > 0
+                ? { Id: { in: paymentIds } }
+                : {};
         return await this.prisma.$transaction(
             async (tx) => {
                 const rows = await tx.creditPayments.findMany({
                     where: {
                         PaymentMethod: 'cheque',
                         Reference: reference,
+                        ...idFilter,
                     },
                     include: { Sales: true },
                 });

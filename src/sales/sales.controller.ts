@@ -59,8 +59,14 @@ export class SalesController {
     @Post('credit-cheques/clear-by-reference/:reference')
     @Permissions('canManageCustomerCheques')
     @HttpCode(HttpStatus.OK)
-    async clearCreditChequesByReference(@Param('reference') reference: string) {
-        return this.salesService.clearCreditChequesByReference(reference);
+    async clearCreditChequesByReference(
+        @Param('reference') reference: string,
+        @Body() body?: { paymentIds?: string[] },
+    ) {
+        return this.salesService.clearCreditChequesByReference(
+            reference,
+            body?.paymentIds,
+        );
     }
 
     @Post('credit-cheques/bounce-by-reference/:reference')
@@ -68,11 +74,12 @@ export class SalesController {
     @HttpCode(HttpStatus.OK)
     async bounceCreditChequesByReference(
         @Param('reference') reference: string,
-        @Body() body?: { reason?: string },
+        @Body() body?: { reason?: string; paymentIds?: string[] },
     ) {
         return this.salesService.bounceCreditChequesByReference(
             reference,
             body?.reason,
+            body?.paymentIds,
         );
     }
 
