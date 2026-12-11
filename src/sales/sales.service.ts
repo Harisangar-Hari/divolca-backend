@@ -279,9 +279,6 @@ export class SalesService {
                 // 9. UPDATE CUSTOMER CREDIT BALANCE
                 // ============================
                 if (customer) {
-                    // Calculate points
-                    const points = Math.floor(finalTotal / 2000);
-
                     // Calculate credit balance update
                     // ✅ Recalculate CreditBalance from ALL of this customer's unpaid sales
                     // (covers cash, card, AND credit — any sale with an outstanding balance)
@@ -297,12 +294,14 @@ export class SalesService {
                     await tx.customers.update({
                         where: { Id: customer.Id },
                         data: {
-                            TotalSpent: { increment: finalTotal },
-                            LoyaltyPoints: { increment: points },
                             CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
                             LastPurchaseDate: new Date(),
                         },
                     });
+
+                    // TotalSpent and loyalty are reset from live invoices.
+                    // Never add a running difference here.
+                    await this.recalcCustomerTotals(tx, customer.Id);
                 }
 
                 // ============================
@@ -902,9 +901,14 @@ export class SalesService {
                         where: { Id: sale.CustomerId },
                         data: {
                             CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
-                            TotalSpent: { decrement: totalRefund },
                         },
                     });
+
+                    // The sale TotalAmount is already reduced above. Reset
+                    // TotalSpent from the live invoices, not from the refund
+                    // amount. The refund ignores the invoice discount, so a
+                    // decrement would take away too much.
+                    await this.recalcCustomerTotals(tx, sale.CustomerId);
                 }
 
                 // Cash refund
@@ -1070,9 +1074,12 @@ export class SalesService {
                     where: { Id: sale.CustomerId },
                     data: {
                         CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
-                        TotalSpent: { decrement: totalAmount },
                     },
                 });
+
+                // The sale is now Status 2 with TotalAmount 0, so the
+                // aggregate leaves it out. Reset instead of decrement.
+                await this.recalcCustomerTotals(tx, sale.CustomerId);
             }
 
             // Cash refund — refund what the customer actually paid
@@ -1247,19 +1254,9 @@ export class SalesService {
                     });
                 }
 
-                // 5. Reverse TotalSpent + Loyalty (leave CreditBalance alone — recalculated at the end)
-                if (sale.CustomerId) {
-                    const totalAmountValue = Number(sale.TotalAmount || 0);
-                    const loyaltyPoints = Math.floor(totalAmountValue / 2000);
-
-                    await tx.customers.update({
-                        where: { Id: sale.CustomerId },
-                        data: {
-                            TotalSpent: { decrement: totalAmountValue },
-                            LoyaltyPoints: { decrement: loyaltyPoints },
-                        },
-                    });
-                }
+                // 5. TotalSpent and loyalty: leave them alone here.
+                // Step 11 resets them from live invoices after the sale is
+                // marked cancelled (Status 4). A decrement would drift.
 
                 // 6. Reverse customer ledger entries
                 if (sale.CustomerId) {
@@ -1397,6 +1394,10 @@ export class SalesService {
                             CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
                         },
                     });
+
+                    // The cancelled sale is Status 4, so the aggregate
+                    // leaves it out. Reset TotalSpent and loyalty.
+                    await this.recalcCustomerTotals(tx, sale.CustomerId);
                 }
 
                 return {
@@ -1985,6 +1986,34 @@ export class SalesService {
         }
     }
 
+    // TotalSpent and loyalty points are reset, never adjusted by a difference.
+    // A running counter drifts: a failed step, a double action, an old invoice
+    // or an invoice discount leaves a permanent error. The sum is the truth.
+    // Cancelled (4) and fully returned (2) sales do not count as spend.
+    private async recalcCustomerTotals(tx: any, customerId: string | null) {
+        if (!customerId) return;
+
+        const live = await tx.sales.aggregate({
+            where: {
+                CustomerId: customerId,
+                Status: { notIn: [2, 4] },
+            },
+            _sum: { TotalAmount: true },
+        });
+
+        const totalSpent =
+            Math.round(Number(live._sum.TotalAmount || 0) * 100) / 100;
+        const loyaltyPoints = Math.floor(totalSpent / 2000);
+
+        await tx.customers.update({
+            where: { Id: customerId },
+            data: {
+                TotalSpent: totalSpent,
+                LoyaltyPoints: loyaltyPoints,
+            },
+        });
+    }
+
     // After an invoice is edited, the SALE ledger row and Customers.TotalSpent
     // still hold the values from checkout. Bring them in line with the new
     // totals so the credit customer screens and the printed invoice agree.
@@ -2002,13 +2031,9 @@ export class SalesService {
         if (!sale.CustomerId) return;
         if (sale.Status === 4) return; // cancelled invoices keep their reversal entry
 
-        const spendDelta = newTotal - Number(sale.TotalAmount || 0);
-        if (spendDelta !== 0) {
-            await tx.customers.update({
-                where: { Id: sale.CustomerId },
-                data: { TotalSpent: { increment: spendDelta } },
-            });
-        }
+        // The caller has already written the new TotalAmount to the sale row.
+        // Reset TotalSpent from live invoices instead of adding a difference.
+        await this.recalcCustomerTotals(tx, sale.CustomerId);
 
         // The SALE row carries the outstanding credit of this invoice. Payments,
         // returns and cheque memos post their own debit/credit rows against the
