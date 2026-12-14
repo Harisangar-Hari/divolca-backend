@@ -1,5 +1,5 @@
 //src/sales/dto/checkout.dto.ts
-import { IsArray, IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min, ValidateNested } from 'class-validator';
+import { ArrayMinSize, IsArray, IsEnum, IsInt, IsNumber, IsOptional, IsString, IsUUID, Min, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export enum PaymentMode {
@@ -12,16 +12,19 @@ export class CheckoutItemDto {
     @IsString()
     productId!: string;
 
-    @IsNumber()
+    @IsInt()
+    @Min(1)
     quantity!: number;
 
     @IsNumber()
+    @Min(0)
     @IsOptional()
     discount?: number;
 }
 
 export class CreateCheckoutDto {
     @IsArray()
+    @ArrayMinSize(1)
     @ValidateNested({ each: true })
     @Type(() => CheckoutItemDto)
     items!: CheckoutItemDto[];
@@ -30,10 +33,12 @@ export class CreateCheckoutDto {
     paymentMode!: PaymentMode;
 
     @IsNumber()
+    @Min(0)
     @IsOptional()
     paidAmount?: number;
 
     @IsNumber()
+    @Min(0)
     @IsOptional()
     invoiceDiscount?: number;
 

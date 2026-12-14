@@ -3,6 +3,7 @@ import { Injectable, BadRequestException, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../prisma/prisma.service';
 import { CashLedgerService } from '../cash-ledger/cash-ledger.service';
 import { AddSaleItemDto, CreateCheckoutDto, EditSaleDto, UpdateSaleItemDto } from './dto/checkout.dto';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { CreateSaleReturnDto } from './dto/return-sale.dto';
 import { RecordBulkCreditChequeDto, RecordCreditChequeDto } from './dto/record-credit-cheque.dto';
@@ -29,6 +30,29 @@ export class SalesService {
         private prisma: PrismaService,
         private cashLedger: CashLedgerService
     ) { }
+
+    // Build a unique invoice number. Two sales at the same millisecond must
+    // not get the same number. The unique index on Sales.InvoiceNumber is the
+    // final guard.
+    private async generateInvoiceNumber(
+        tx: Prisma.TransactionClient
+    ): Promise<string> {
+        for (let attempt = 0; attempt < 5; attempt++) {
+            const suffix =
+                attempt === 0
+                    ? ''
+                    : '-' + Math.floor(1000 + Math.random() * 9000);
+            const candidate = 'INV-' + Date.now() + suffix;
+            const exists = await tx.sales.findFirst({
+                where: { InvoiceNumber: candidate },
+                select: { Id: true },
+            });
+            if (!exists) return candidate;
+        }
+        throw new BadRequestException(
+            'Could not create a unique invoice number. Try again.'
+        );
+    }
 
     // ============================
     // CHECKOUT / CREATE SALE
@@ -107,7 +131,7 @@ export class SalesService {
                 const sale = await tx.sales.create({
                     data: {
                         Id: randomUUID(),
-                        InvoiceNumber: 'INV-' + Date.now(),
+                        InvoiceNumber: await this.generateInvoiceNumber(tx),
                         CreatedAt: new Date(),
                         Status: SaleStatus.PENDING,
                         TotalAmount: 0,
@@ -133,12 +157,6 @@ export class SalesService {
                         throw new BadRequestException(`Product not found: ${item.productId}`);
                     }
 
-                    if (product.StockQty < item.quantity) {
-                        throw new BadRequestException(
-                            `Not enough stock for ${product.Name}. Available: ${product.StockQty}`
-                        );
-                    }
-
                     const price = Number(product.Price);
                     const qty = item.quantity;
                     const lineSubtotal = price * qty;
@@ -150,11 +168,21 @@ export class SalesService {
                     totalItemDiscount += itemDiscountTotal;
                     totalAfterItemDiscounts += lineTotal;
 
-                    // Reduce Stock
-                    await tx.products.update({
-                        where: { Id: product.Id },
+                    // Reduce stock in one conditional statement. Two tills
+                    // that sell the same product at the same time cannot both
+                    // pass a stock check and drive the stock negative.
+                    const stockUpdate = await tx.products.updateMany({
+                        where: {
+                            Id: product.Id,
+                            StockQty: { gte: item.quantity },
+                        },
                         data: { StockQty: { decrement: item.quantity } },
                     });
+                    if (stockUpdate.count === 0) {
+                        throw new BadRequestException(
+                            `Not enough stock for ${product.Name}. Available: ${product.StockQty}`
+                        );
+                    }
 
                     // Create Sale Item
                     await tx.saleItems.create({
@@ -164,6 +192,7 @@ export class SalesService {
                             ProductId: product.Id,
                             Quantity: qty,
                             UnitPrice: price,
+                            CostPrice: Number(product.CostPrice ?? 0),
                             Discount: itemDiscountTotal,
                             Total: lineTotal,
                         },
@@ -187,10 +216,44 @@ export class SalesService {
                     // Credit sale: paidAmount is initial payment, balance remains
                     paid = Math.min(receivedAmount, finalTotal);
                     balance = finalTotal - paid;
+
+                    // A blocked customer and the credit limit stop here.
+                    const creditLimit = Number(customer.CreditLimit ?? 0);
+                    const currentBalance = Number(customer.CreditBalance ?? 0);
+                    if (customer.IsBlocked) {
+                        throw new BadRequestException('Customer is blocked');
+                    }
+                    if (
+                        creditLimit > 0 &&
+                        currentBalance + balance > creditLimit + 0.01
+                    ) {
+                        throw new BadRequestException(
+                            `Credit limit exceeded. Limit: ${creditLimit}, ` +
+                            `outstanding: ${currentBalance}, ` +
+                            `this sale adds: ${balance}`
+                        );
+                    }
+                } else if (
+                    dto.paymentMode === PaymentMode.CARD &&
+                    receivedAmount <= 0
+                ) {
+                    // The card terminal charges the full total and no cash is
+                    // counted. Do not turn this into a credit sale.
+                    paid = finalTotal;
+                    balance = 0;
                 } else {
                     // Cash/Card: full payment expected
                     paid = Math.min(receivedAmount, finalTotal);
                     balance = finalTotal - paid;
+
+                    // Never turn an underpaid cash/card sale into credit by
+                    // accident. A debt here must be recorded as a credit sale.
+                    if (receivedAmount + 0.01 < finalTotal) {
+                        throw new BadRequestException(
+                            `Paid amount ${receivedAmount} is less than total ${finalTotal}. ` +
+                            'Use a credit sale for a partial payment.'
+                        );
+                    }
 
                     // For cash, if receivedAmount > finalTotal, it's overpayment (change)
                     if (receivedAmount > finalTotal) {
@@ -239,7 +302,8 @@ export class SalesService {
                             paid,
                             'SALE',
                             sale.InvoiceNumber,
-                            `Cash received for ${sale.InvoiceNumber}`
+                            `Cash received for ${sale.InvoiceNumber}`,
+                            tx
                         );
                     } else if (dto.paymentMode === PaymentMode.CREDIT) {
                         // If there's an initial payment on credit sale
@@ -291,10 +355,16 @@ export class SalesService {
                         _sum: { BalanceAmount: true },
                     });
 
+                    const newCreditBalance = Number(
+                        unpaid._sum.BalanceAmount || 0
+                    );
+                    const creditLimit = Number(customer.CreditLimit ?? 0);
+
                     await tx.customers.update({
                         where: { Id: customer.Id },
                         data: {
-                            CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
+                            CreditBalance: newCreditBalance,
+                            AvailableCredit: creditLimit - newCreditBalance,
                             LastPurchaseDate: new Date(),
                         },
                     });
@@ -602,24 +672,9 @@ export class SalesService {
                     },
                 });
 
-                // Recalc CreditBalance
-                const unpaid = await tx.sales.aggregate({
-                    where: {
-                        CustomerId: sale.CustomerId,
-                        BalanceAmount: { gt: 0 },
-                        Status: { not: 4 },
-                    },
-                    _sum: { BalanceAmount: true },
-                });
-
-                await tx.customers.update({
-                    where: { Id: sale.CustomerId },
-                    data: {
-                        CreditBalance: Number(
-                            unpaid._sum.BalanceAmount || 0
-                        ),
-                        LastPaymentDate: new Date(),
-                    },
+                // Recalc CreditBalance and AvailableCredit together.
+                await this.recalcCustomerCredit(tx, sale.CustomerId, {
+                    LastPaymentDate: new Date(),
                 });
             }
 
@@ -628,7 +683,8 @@ export class SalesService {
                 amount,
                 'CREDIT_PAYMENT',
                 sale.InvoiceNumber,
-                `Credit payment received for ${sale.InvoiceNumber}`
+                `Credit payment received for ${sale.InvoiceNumber}`,
+                tx
             );
 
             return {
@@ -674,6 +730,12 @@ export class SalesService {
                     throw new BadRequestException('Invoice is already fully returned');
                 }
 
+                if (sale.Status === SaleStatus.CANCELLED) {
+                    throw new BadRequestException(
+                        'Cannot return a cancelled invoice'
+                    );
+                }
+
                 // ============================================================
                 // ✅ Correct invoice discount rate
                 // Sale.TotalAmount = AfterItemDiscount − InvoiceDiscount
@@ -714,18 +776,11 @@ export class SalesService {
                         );
                     }
 
-                    // Calculate already returned quantity for this item
-                    const alreadyReturned = sale.SaleReturns.reduce(
-                        (sum, ret) =>
-                            sum +
-                            ret.SaleReturnItems.filter(
-                                (ri) => ri.ProductId === item.productId
-                            ).reduce((s, ri) => s + ri.Quantity, 0),
-                        0
-                    );
-
+                    // SaleItems.Quantity already excludes past returns, because
+                    // every return reduces it. Do not subtract SaleReturns here
+                    // again: that would remove the quantity twice.
                     const originalQuantity = saleItem.Quantity;
-                    const availableQty = originalQuantity - alreadyReturned;
+                    const availableQty = originalQuantity;
 
                     if (item.quantity > availableQty) {
                         throw new BadRequestException(
@@ -781,7 +836,7 @@ export class SalesService {
                     // displayed on the frontend stays correct.
                     // ============================================================
                     const remainingQty =
-                        originalQuantity - item.quantity - alreadyReturned;
+                        originalQuantity - item.quantity;
 
                     if (remainingQty <= 0) {
                         await tx.saleItems.delete({
@@ -887,22 +942,8 @@ export class SalesService {
                         },
                     });
 
-                    // ✅ Recalculate — no dependency on sale.Customers being loaded
-                    const unpaid = await tx.sales.aggregate({
-                        where: {
-                            CustomerId: sale.CustomerId,
-                            BalanceAmount: { gt: 0 },
-                            Status: { not: 4 },
-                        },
-                        _sum: { BalanceAmount: true },
-                    });
-
-                    await tx.customers.update({
-                        where: { Id: sale.CustomerId },
-                        data: {
-                            CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
-                        },
-                    });
+                    // Recalculate CreditBalance and AvailableCredit together.
+                    await this.recalcCustomerCredit(tx, sale.CustomerId);
 
                     // The sale TotalAmount is already reduced above. Reset
                     // TotalSpent from the live invoices, not from the refund
@@ -918,7 +959,8 @@ export class SalesService {
                         cashRefund,
                         'RETURN',
                         dto.invoiceNumber,
-                        `Cash refund for ${dto.invoiceNumber}`
+                        `Cash refund for ${dto.invoiceNumber}`,
+                        tx
                     );
                 }
 
@@ -993,6 +1035,10 @@ export class SalesService {
                 throw new BadRequestException('Already fully returned');
             }
 
+            if (sale.Status === SaleStatus.CANCELLED) {
+                throw new BadRequestException('Cannot return a cancelled invoice');
+            }
+
             const totalAmount = Number(sale.TotalAmount);
 
             // Restore stock
@@ -1039,7 +1085,8 @@ export class SalesService {
                     BalanceAmount: 0,
                     IsCreditSale: false,
                     HasReturns: true,
-                    ReturnedAmount: totalAmount,
+                    ReturnedAmount:
+                        Number(sale.ReturnedAmount ?? 0) + totalAmount,
                     SubTotal: 0,
                     InvoiceDiscount: 0,
                     TotalAmount: 0,
@@ -1060,22 +1107,8 @@ export class SalesService {
                     },
                 });
 
-                // ✅ Recalculate CreditBalance from unpaid sales — no dependency on sale.Customers
-                const unpaid = await tx.sales.aggregate({
-                    where: {
-                        CustomerId: sale.CustomerId,
-                        BalanceAmount: { gt: 0 },
-                        Status: { not: 4 },
-                    },
-                    _sum: { BalanceAmount: true },
-                });
-
-                await tx.customers.update({
-                    where: { Id: sale.CustomerId },
-                    data: {
-                        CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
-                    },
-                });
+                // Recalculate CreditBalance and AvailableCredit together.
+                await this.recalcCustomerCredit(tx, sale.CustomerId);
 
                 // The sale is now Status 2 with TotalAmount 0, so the
                 // aggregate leaves it out. Reset instead of decrement.
@@ -1090,7 +1123,8 @@ export class SalesService {
                     refundAmount,
                     'RETURN',
                     invoiceNumber,
-                    `Full refund for ${invoiceNumber}`
+                    `Full refund for ${invoiceNumber}`,
+                    tx
                 );
             }
 
@@ -1299,7 +1333,8 @@ export class SalesService {
                         'CANCELLATION',
                         sale.InvoiceNumber,
                         `Cancellation refund for ${sale.InvoiceNumber}${reason ? ` (${reason})` : ''
-                        }`
+                        }`,
+                        tx
                     );
                 }
 
@@ -1377,23 +1412,7 @@ export class SalesService {
                 // Runs AFTER the sale is marked cancelled so it's excluded from the sum.
                 // ============================================================
                 if (sale.CustomerId) {
-                    const unpaid = await tx.sales.aggregate({
-                        where: {
-                            CustomerId: sale.CustomerId,
-                            BalanceAmount: { gt: 0 },
-                            Status: { not: 4 },
-                        },
-                        _sum: { BalanceAmount: true },
-                    });
-
-
-
-                    await tx.customers.update({
-                        where: { Id: sale.CustomerId },
-                        data: {
-                            CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
-                        },
-                    });
+                    await this.recalcCustomerCredit(tx, sale.CustomerId);
 
                     // The cancelled sale is Status 4, so the aggregate
                     // leaves it out. Reset TotalSpent and loyalty.
@@ -1568,6 +1587,7 @@ export class SalesService {
                                 ProductId: dtoItem.productId,
                                 Quantity: qty,
                                 UnitPrice: unitPrice,
+                                CostPrice: Number(product.CostPrice ?? 0),
                                 Discount: totalDiscount,
                                 Total: newTotal,
                             },
@@ -1986,6 +2006,43 @@ export class SalesService {
         }
     }
 
+    // CreditBalance and AvailableCredit must always move together.
+    // AvailableCredit = CreditLimit - CreditBalance. Never write one alone.
+    private async recalcCustomerCredit(
+        tx: any,
+        customerId: string | null,
+        extra: Record<string, any> = {}
+    ): Promise<number> {
+        if (!customerId) return 0;
+
+        const unpaid = await tx.sales.aggregate({
+            where: {
+                CustomerId: customerId,
+                BalanceAmount: { gt: 0 },
+                Status: { not: 4 },
+            },
+            _sum: { BalanceAmount: true },
+        });
+        const creditBalance = Number(unpaid._sum.BalanceAmount || 0);
+
+        const customer = await tx.customers.findUnique({
+            where: { Id: customerId },
+            select: { CreditLimit: true },
+        });
+        const creditLimit = Number(customer?.CreditLimit ?? 0);
+
+        await tx.customers.update({
+            where: { Id: customerId },
+            data: {
+                CreditBalance: creditBalance,
+                AvailableCredit: creditLimit - creditBalance,
+                ...extra,
+            },
+        });
+
+        return creditBalance;
+    }
+
     // TotalSpent and loyalty points are reset, never adjusted by a difference.
     // A running counter drifts: a failed step, a double action, an old invoice
     // or an invoice discount leaves a permanent error. The sum is the truth.
@@ -2156,6 +2213,7 @@ export class SalesService {
                     ProductId: dto.productId, // ✅ Now guaranteed to be a string
                     Quantity: quantity,
                     UnitPrice: unitPrice,
+                    CostPrice: Number(product.CostPrice ?? 0),
                     Discount: discount,
                     Total: total,
                 },
@@ -2229,31 +2287,7 @@ export class SalesService {
     }
 
     private async recalculateCustomerBalance(tx: any, customerId: string): Promise<number> {
-        // 1. Get all sales for this customer with outstanding balance
-        const sales = await tx.sales.findMany({
-            where: {
-                CustomerId: customerId,
-                BalanceAmount: { gt: 0 },
-                Status: { not: 4 }, // Exclude cancelled sales
-            },
-            select: {
-                BalanceAmount: true,
-            },
-        });
-
-        // 2. Calculate total outstanding balance
-        const totalBalance = sales.reduce(
-            (sum, sale) => sum + Number(sale.BalanceAmount),
-            0
-        );
-
-        // 3. Update customer's credit balance
-        await tx.customers.update({
-            where: { Id: customerId },
-            data: {
-                CreditBalance: totalBalance,
-            },
-        });
+        const totalBalance = await this.recalcCustomerCredit(tx, customerId);
 
         console.log(`🔄 Recalculated balance for customer ${customerId}: ${totalBalance}`);
 
@@ -2329,6 +2363,10 @@ export class SalesService {
                             CreatedAt: new Date(),
                         },
                     });
+
+                    // The invoice balance just dropped, so the customer
+                    // balance and the available credit must drop with it.
+                    await this.recalcCustomerCredit(tx, sale.CustomerId);
                 }
 
                 return {
@@ -2469,7 +2507,8 @@ export class SalesService {
                         `CREDIT_CHEQUE_ADVANCE_CLEARED (Cheque #${payment.Reference || payment.Id})`,
                         payment.Reference || 'ADVANCE',
                         `Advance portion of cheque #${payment.Reference || payment.Id
-                        } cleared`
+                        } cleared`,
+                        tx
                     );
                 } else {
                     // ============ SALE ROW ============
@@ -2483,7 +2522,8 @@ export class SalesService {
                         `Cheque cleared for ${sale.InvoiceNumber}${payment.Reference
                             ? ` (Cheque #${payment.Reference})`
                             : ''
-                        }`
+                        }`,
+                        tx
                     );
 
                     await tx.salePayments.create({
@@ -2532,12 +2572,6 @@ export class SalesService {
                     throw new BadRequestException('This payment is not a cheque');
                 }
 
-                if (payment.Status === 'cleared') {
-                    throw new BadRequestException(
-                        'Cannot bounce a cleared cheque'
-                    );
-                }
-
                 if (payment.Status === 'bounced') {
                     throw new BadRequestException(
                         'Cheque already marked as bounced'
@@ -2546,8 +2580,11 @@ export class SalesService {
 
                 const amount = Number(payment.Amount);
                 const isAdvance = payment.SaleId === null;
+                // A cleared cheque can still be returned by the bank.
+                // The bounce reverses the clear (cash IN and payment row).
+                const wasCleared = payment.Status === 'cleared';
 
-                // ✅ Fallback customer id
+                // ✓ Fallback customer id
                 const customerId =
                     payment.CustomerId ||
                     payment.Sales?.CustomerId ||
@@ -2566,14 +2603,51 @@ export class SalesService {
                     },
                 });
 
+                if (wasCleared) {
+                    // Money never reached the bank — post the cash OUT back.
+                    await this.cashLedger.add(
+                        'OUT',
+                        amount,
+                        `CREDIT_CHEQUE_BOUNCE_REVERSAL (Cheque #${payment.Reference || payment.Id})`,
+                        isAdvance
+                            ? payment.Reference || 'ADVANCE'
+                            : payment.Sales!.InvoiceNumber,
+                        `Cleared cheque returned${isAdvance
+                            ? ' (advance portion)'
+                            : ` for ${payment.Sales!.InvoiceNumber}`
+                        }`,
+                        tx
+                    );
+
+                    if (!isAdvance) {
+                        // Remove the received-payment row the clear created.
+                        const clearedAt = payment.ClearedAt
+                            ? new Date(payment.ClearedAt).getTime()
+                            : Date.now();
+                        await tx.salePayments.deleteMany({
+                            where: {
+                                SaleId: payment.SaleId!,
+                                PaymentMode: 'cheque',
+                                Amount: amount,
+                                Reference: payment.Reference || null,
+                                Status: 'completed',
+                                PaidAt: {
+                                    gte: new Date(clearedAt - 60000),
+                                    lte: new Date(clearedAt + 60000),
+                                },
+                            },
+                        });
+                    }
+                }
+
                 if (isAdvance) {
                     // ============ ADVANCE ROW ============
                     if (customerId) {
                         await tx.customers.update({
                             where: { Id: customerId },
-                            data: {
-                                PendingAdvance: { decrement: amount },
-                            },
+                            data: wasCleared
+                                ? { AdvanceBalance: { decrement: amount } }
+                                : { PendingAdvance: { decrement: amount } },
                         });
 
                         await tx.customerLedgerEntries.create({
@@ -2625,23 +2699,7 @@ export class SalesService {
                         },
                     });
 
-                    const unpaid = await tx.sales.aggregate({
-                        where: {
-                            CustomerId: sale.CustomerId,
-                            BalanceAmount: { gt: 0 },
-                            Status: { not: 4 },
-                        },
-                        _sum: { BalanceAmount: true },
-                    });
-
-                    await tx.customers.update({
-                        where: { Id: sale.CustomerId },
-                        data: {
-                            CreditBalance: Number(
-                                unpaid._sum.BalanceAmount || 0
-                            ),
-                        },
-                    });
+                    await this.recalcCustomerCredit(tx, sale.CustomerId);
                 }
 
                 return {
@@ -2690,13 +2748,6 @@ export class SalesService {
                     );
                 }
 
-                const cleared = rows.filter((r) => r.Status === 'cleared');
-                if (cleared.length > 0) {
-                    throw new BadRequestException(
-                        'Cannot bounce a cleared cheque'
-                    );
-                }
-
                 const alreadyBounced = rows.filter(
                     (r) => r.Status === 'bounced'
                 );
@@ -2706,7 +2757,11 @@ export class SalesService {
                     );
                 }
 
-                const pending = rows.filter((r) => r.Status === 'pending');
+                // A cleared cheque can still be returned by the bank, so
+                // cleared rows are reversed too.
+                const pending = rows.filter(
+                    (r) => r.Status === 'pending' || r.Status === 'cleared'
+                );
 
                 // ✅ Fallback customer id
                 const fallbackCustomerId =
@@ -2717,15 +2772,54 @@ export class SalesService {
                 let totalReversed = 0;
                 let bouncedCount = 0;
                 let totalAdvanceReversed = 0;
+                let totalClearedAdvanceReversed = 0;
                 let advanceCustomerId: string | null = null;
                 const affectedCustomerIds = new Set<string>();
 
                 for (const row of pending) {
                     const amount = Number(row.Amount);
+                    const wasCleared = row.Status === 'cleared';
                     totalReversed += amount;
                     bouncedCount++;
 
                     const isAdvance = row.SaleId === null;
+
+                    if (wasCleared) {
+                        // Money never reached the bank — post the cash OUT.
+                        await this.cashLedger.add(
+                            'OUT',
+                            amount,
+                            `CREDIT_CHEQUE_BOUNCE_REVERSAL (Cheque #${row.Reference || reference})`,
+                            isAdvance
+                                ? row.Reference || 'ADVANCE'
+                                : row.Sales!.InvoiceNumber,
+                            `Cleared cheque returned${isAdvance
+                                ? ' (advance portion)'
+                                : ` for ${row.Sales!.InvoiceNumber}`
+                            }`,
+                            tx
+                        );
+
+                        if (!isAdvance) {
+                            // Remove the received-payment row the clear made.
+                            const clearedAt = row.ClearedAt
+                                ? new Date(row.ClearedAt).getTime()
+                                : Date.now();
+                            await tx.salePayments.deleteMany({
+                                where: {
+                                    SaleId: row.SaleId!,
+                                    PaymentMode: 'cheque',
+                                    Amount: amount,
+                                    Reference: row.Reference || null,
+                                    Status: 'completed',
+                                    PaidAt: {
+                                        gte: new Date(clearedAt - 60000),
+                                        lte: new Date(clearedAt + 60000),
+                                    },
+                                },
+                            });
+                        }
+                    }
 
                     const combinedNote = reason
                         ? `${row.Note || ''} | BOUNCED: ${reason}`.trim()
@@ -2742,7 +2836,11 @@ export class SalesService {
 
                     if (isAdvance) {
                         // ============ ADVANCE ROW ============
-                        totalAdvanceReversed += amount;
+                        if (wasCleared) {
+                            totalClearedAdvanceReversed += amount;
+                        } else {
+                            totalAdvanceReversed += amount;
+                        }
 
                         const custId = row.CustomerId || fallbackCustomerId;
                         if (custId && !advanceCustomerId) {
@@ -2800,51 +2898,56 @@ export class SalesService {
                     }
                 }
 
-                // Bulk update PendingAdvance
-                if (totalAdvanceReversed > 0 && advanceCustomerId) {
+                // Bulk update PendingAdvance, and cleared advance from the
+                // customer's available advance.
+                if (
+                    advanceCustomerId &&
+                    (totalAdvanceReversed > 0 || totalClearedAdvanceReversed > 0)
+                ) {
                     await tx.customers.update({
                         where: { Id: advanceCustomerId },
                         data: {
-                            PendingAdvance: {
-                                decrement: totalAdvanceReversed,
-                            },
+                            ...(totalAdvanceReversed > 0
+                                ? {
+                                    PendingAdvance: {
+                                        decrement: totalAdvanceReversed,
+                                    },
+                                }
+                                : {}),
+                            ...(totalClearedAdvanceReversed > 0
+                                ? {
+                                    AdvanceBalance: {
+                                        decrement: totalClearedAdvanceReversed,
+                                    },
+                                }
+                                : {}),
                         },
                     });
                 }
 
-                // Recalc CreditBalance per affected customer
+                // Recalc CreditBalance and AvailableCredit per affected customer
                 for (const customerId of affectedCustomerIds) {
-                    const unpaid = await tx.sales.aggregate({
-                        where: {
-                            CustomerId: customerId,
-                            BalanceAmount: { gt: 0 },
-                            Status: { not: 4 },
-                        },
-                        _sum: { BalanceAmount: true },
-                    });
-
-                    await tx.customers.update({
-                        where: { Id: customerId },
-                        data: {
-                            CreditBalance: Number(
-                                unpaid._sum.BalanceAmount || 0
-                            ),
-                        },
-                    });
+                    await this.recalcCustomerCredit(tx, customerId);
                 }
 
                 return {
                     ChequeNumber: reference,
                     InvoicesReversed: bouncedCount,
                     TotalReversed: totalReversed,
-                    AdvanceReversed: totalAdvanceReversed,
+                    AdvanceReversed:
+                        totalAdvanceReversed + totalClearedAdvanceReversed,
                     message:
-                        totalAdvanceReversed > 0
+                        totalAdvanceReversed + totalClearedAdvanceReversed > 0
                             ? `Cheque bounced — Rs ${(
-                                totalReversed - totalAdvanceReversed
+                                totalReversed -
+                                totalAdvanceReversed -
+                                totalClearedAdvanceReversed
                             ).toFixed(
                                 2
-                            )} re-added to outstanding, Rs ${totalAdvanceReversed.toFixed(
+                            )} re-added to outstanding, Rs ${(
+                                totalAdvanceReversed +
+                                totalClearedAdvanceReversed
+                            ).toFixed(
                                 2
                             )} pending advance removed`
                             : `Cheque bounced — Rs ${totalReversed} re-added to outstanding across ${bouncedCount} invoice(s)`,
@@ -2963,6 +3066,10 @@ export class SalesService {
                         Amount: amount,
                     });
                 }
+
+                // Every selected invoice lost its balance above. Keep the
+                // customer balance and available credit in step.
+                await this.recalcCustomerCredit(tx, customerId);
 
                 return {
                     message: `Cheque recorded against ${sales.length} invoice(s) — awaiting clearance`,
@@ -3083,7 +3190,8 @@ export class SalesService {
                             amount,
                             `CREDIT_CHEQUE_ADVANCE_CLEARED (Cheque #${reference})`,
                             reference,
-                            `Advance portion of cheque #${reference} cleared`
+                            `Advance portion of cheque #${reference} cleared`,
+                            tx
                         );
                     } else {
                         // ============ SALE ROW ============
@@ -3094,7 +3202,8 @@ export class SalesService {
                             amount,
                             `CREDIT_CHEQUE_CLEARED (Cheque #${reference})`,
                             sale.InvoiceNumber,
-                            `Cheque cleared for ${sale.InvoiceNumber} (Cheque #${reference})`
+                            `Cheque cleared for ${sale.InvoiceNumber} (Cheque #${reference})`,
+                            tx
                         );
 
                         await tx.salePayments.create({
@@ -3346,23 +3455,8 @@ export class SalesService {
                         },
                     });
 
-                    const unpaid = await tx.sales.aggregate({
-                        where: {
-                            CustomerId: sale.CustomerId,
-                            BalanceAmount: { gt: 0 },
-                            Status: { not: 4 },
-                        },
-                        _sum: { BalanceAmount: true },
-                    });
-
-                    await tx.customers.update({
-                        where: { Id: sale.CustomerId },
-                        data: {
-                            CreditBalance: Number(
-                                unpaid._sum.BalanceAmount || 0
-                            ),
-                            LastPaymentDate: new Date(),
-                        },
+                    await this.recalcCustomerCredit(tx, sale.CustomerId, {
+                        LastPaymentDate: new Date(),
                     });
                 }
 
@@ -3373,7 +3467,8 @@ export class SalesService {
                     'DELIVERY_COLLECTION',
                     sale.InvoiceNumber,
                     `Delivery cash for ${sale.InvoiceNumber}${dto.collectedBy ? ` (${dto.collectedBy})` : ''
-                    }`
+                    }`,
+                    tx
                 );
 
                 return {
@@ -3567,22 +3662,8 @@ export class SalesService {
                     });
                 }
 
-                // 6. Recalculate CreditBalance
-                const unpaid = await tx.sales.aggregate({
-                    where: {
-                        CustomerId: dto.customerId,
-                        BalanceAmount: { gt: 0 },
-                        Status: { not: 4 },
-                    },
-                    _sum: { BalanceAmount: true },
-                });
-
-                await tx.customers.update({
-                    where: { Id: dto.customerId },
-                    data: {
-                        CreditBalance: Number(unpaid._sum.BalanceAmount || 0),
-                    },
-                });
+                // 6. Recalculate CreditBalance and AvailableCredit
+                await this.recalcCustomerCredit(tx, dto.customerId);
 
                 const allocatedToInvoices = dto.amount - advancePortion;
 

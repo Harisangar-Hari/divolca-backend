@@ -82,8 +82,14 @@ export class SuppliersController {
 
     @Post('cheque/clear-by-number/:chequeNumber')
     @Permissions('canManageSupplierCheques')
-    clearChequeByNumber(@Param('chequeNumber') chequeNumber: string) {
-        return this.suppliersService.clearChequeByNumber(chequeNumber);
+    clearChequeByNumber(
+        @Param('chequeNumber') chequeNumber: string,
+        @Body() body?: { paymentIds?: string[] }
+    ) {
+        return this.suppliersService.clearChequeByNumber(
+            chequeNumber,
+            body?.paymentIds
+        );
     }
 
 
@@ -92,11 +98,12 @@ export class SuppliersController {
     @HttpCode(HttpStatus.OK)
     async bounceChequeByNumber(
         @Param('chequeNumber') chequeNumber: string,
-        @Body() body?: { reason?: string }
+        @Body() body?: { reason?: string; paymentIds?: string[] }
     ) {
         return this.suppliersService.bounceChequeByNumber(
             chequeNumber,
-            body?.reason
+            body?.reason,
+            body?.paymentIds
         );
     }
 

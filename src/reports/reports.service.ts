@@ -84,10 +84,48 @@ export class ReportsService {
     }
 
     // ============================
+    // TEST DATA RULE
+    // A sale is test data when its customer is a test customer, or when
+    // any line holds a test product. Reports must not show test data.
+    // ============================
+    private notTestSales(): Prisma.SalesWhereInput {
+        return {
+            AND: [
+                {
+                    OR: [
+                        { CustomerId: null },
+                        { Customers: { IsTestCustomer: false } },
+                    ],
+                },
+                {
+                    SaleItems: {
+                        none: { Products: { IsTestProduct: true } },
+                    },
+                },
+                {
+                    // A fully returned test sale has no items left, so also
+                    // look at what was returned.
+                    NOT: {
+                        SaleReturns: {
+                            some: {
+                                SaleReturnItems: {
+                                    some: { Products: { IsTestProduct: true } },
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        };
+    }
+
+    // ============================
     // STOCK IN HAND WITH FILTERS
     // ============================
     async getStockInHandFiltered(options: StockFilterOptions) {
-        const where: Prisma.ProductsWhereInput = {};
+        const where: Prisma.ProductsWhereInput = {
+            IsTestProduct: false,
+        };
 
         if (options.categoryId) {
             where.CategoryId = options.categoryId;
@@ -154,6 +192,7 @@ export class ReportsService {
     async getLowStockItems() {
         const products = await this.prisma.products.findMany({
             where: {
+                IsTestProduct: false,
                 StockQty: {
                     lte: this.prisma.products.fields.ReorderLevel,
                 },
@@ -189,6 +228,7 @@ export class ReportsService {
     // ============================
     async getStockValueSummary() {
         const products = await this.prisma.products.findMany({
+            where: { IsTestProduct: false },
             select: {
                 StockQty: true,
                 CostPrice: true,
@@ -582,19 +622,12 @@ export class ReportsService {
             where.Status = { not: 4 };
         }
 
-        // ✅ Exclude test customers (but keep walk-in sales with null CustomerId)
-        const testCustomerFilter: Prisma.SalesWhereInput = {
-            OR: [
-                { CustomerId: null },                          // walk-in sales
-                { Customers: { IsTestCustomer: false } },       // real customers only
-            ],
-        };
-
-        // Combine with existing where
+        // ✅ Exclude test data, but keep walk-in sales with no customer
+        const notTest = this.notTestSales();
         if (where.AND) {
-            (where.AND as any[]).push(testCustomerFilter);
+            (where.AND as any[]).push(notTest);
         } else {
-            where.AND = [testCustomerFilter];
+            where.AND = [notTest];
         }
 
         const sales = await this.prisma.sales.findMany({
@@ -688,6 +721,7 @@ export class ReportsService {
     // ============================
     async getCustomerReport() {
         const customers = await this.prisma.customers.findMany({
+            where: { IsTestCustomer: false },
             include: {
                 Sales: true,
             },
@@ -796,6 +830,13 @@ export class ReportsService {
             where.CreatedAt = createdAtFilter;
         }
 
+        // A cancelled invoice (4) is not revenue. A fully returned invoice (2)
+        // has zero value and no items, so it adds nothing.
+        where.Status = { notIn: [2, 4] };
+
+        // Test data never enters the profit and loss report.
+        where.AND = [this.notTestSales()];
+
         const sales = await this.prisma.sales.findMany({
             where,
             include: {
@@ -812,9 +853,26 @@ export class ReportsService {
         let totalProfit = 0;
 
         sales.forEach((sale) => {
+            // Item totals do not include the invoice-level discount. Spread the
+            // invoice discount over the item totals, so revenue equals the
+            // money the invoice really earns.
+            const itemTotalSum = sale.SaleItems.reduce(
+                (sum, item) => sum + Number(item.Total),
+                0
+            );
+            const netInvoiceTotal = Number(sale.TotalAmount);
+            const revenueFactor =
+                itemTotalSum > 0 ? netInvoiceTotal / itemTotalSum : 0;
+
             sale.SaleItems.forEach((item) => {
-                const revenue = Number(item.Total);
-                const cost = Number(item.Products.CostPrice) * item.Quantity;
+                const revenue = Number(item.Total) * revenueFactor;
+                // Use the cost saved on the sale line. Old rows have no saved
+                // cost, so they fall back to the current product cost.
+                const unitCost =
+                    item.CostPrice != null
+                        ? Number(item.CostPrice)
+                        : Number(item.Products.CostPrice);
+                const cost = unitCost * item.Quantity;
 
                 totalRevenue += revenue;
                 totalCost += cost;

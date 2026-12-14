@@ -42,6 +42,7 @@
 
 // src/auth/auth.module.ts
 import { Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { AuthService } from './auth.service';
@@ -54,9 +55,15 @@ import { RolesGuard } from './guards/roles.guard';
     imports: [
         PrismaModule,
         PassportModule,
-        JwtModule.register({
-            secret: process.env.JWT_SECRET || 'your-secret-key',
-            signOptions: { expiresIn: '24h' },
+        JwtModule.registerAsync({
+            imports: [ConfigModule],
+            inject: [ConfigService],
+            useFactory: (config: ConfigService) => ({
+                // No fallback secret. If JWT_SECRET is missing the app must
+                // stop at startup, not sign tokens with a public string.
+                secret: config.getOrThrow<string>('JWT_SECRET'),
+                signOptions: { expiresIn: '24h' },
+            }),
         }),
     ],
     controllers: [AuthController],

@@ -24,59 +24,59 @@ export class ExpenseService {
     async create(dto: CreateExpenseDto) {
 
 
-        const expense =
-            await this.prisma.expenses.create({
+        // The expense and its cash entry are one record. If the cash entry
+        // fails, the expense must not stay in the database alone.
+        return await this.prisma.$transaction(
 
-                data: {
+            async (tx) => {
 
-                    Id:
-                        crypto.randomUUID(),
+                const expense = await tx.expenses.create({
 
-                    Title:
-                        dto.title,
+                    data: {
 
-                    Amount:
-                        dto.amount,
+                        Id: crypto.randomUUID(),
 
-                    Category:
-                        dto.category,
+                        Title: dto.title,
 
-                    Notes:
-                        dto.notes,
+                        Amount: dto.amount,
 
-                    ExpenseDate:
-                        new Date()
+                        Category: dto.category,
 
-                }
+                        Notes: dto.notes,
 
-            });
+                        ExpenseDate: new Date()
 
+                    }
+
+                });
 
 
-        // CASH LEDGER OUT
 
-        this.cashLedger.add(
+                // CASH LEDGER OUT
 
-            "OUT",
+                await this.cashLedger.add(
 
-            dto.amount,
+                    "OUT",
 
-            "EXPENSE",
+                    dto.amount,
 
-            expense.Id,
+                    "EXPENSE",
 
-            dto.title
+                    expense.Id,
+
+                    dto.title,
+
+                    tx
+
+                );
+
+
+
+                return expense;
+
+            }
 
         );
-
-
-
-        await this.prisma.$executeRaw`SELECT 1`;
-
-
-
-        return expense;
-
 
     }
 
@@ -88,15 +88,15 @@ export class ExpenseService {
 
     async findAll() {
 
-
         return await this.prisma.expenses.findMany({
 
             orderBy: {
+
                 ExpenseDate: 'desc'
+
             }
 
         });
-
 
     }
 

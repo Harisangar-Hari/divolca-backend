@@ -572,7 +572,8 @@ export class SuppliersService {
                         totalAmount,
                         'SUPPLIER_PAYMENT',
                         reference,
-                        `Cash payment to supplier for ${reference}`
+                        `Cash payment to supplier for ${reference}`,
+                        tx
                     );
                 }
 
@@ -791,7 +792,8 @@ export class SuppliersService {
                     amount,
                     'SUPPLIER_CHEQUE_ADVANCE_CLEARED',
                     cheque.ChequeNumber || 'N/A',
-                    `Advance portion of cheque #${cheque.ChequeNumber} cleared`
+                    `Advance portion of cheque #${cheque.ChequeNumber} cleared`,
+                    tx
                 );
             } else if (!cheque.CashLedgerPosted) {
                 await this.cashLedger.add(
@@ -800,7 +802,8 @@ export class SuppliersService {
                     'SUPPLIER_CHEQUE_CLEARED',
                     cheque.Purchases?.InvoiceNumber || 'N/A',
                     `Cheque cleared for ${cheque.Purchases?.InvoiceNumber || 'N/A'
-                    }`
+                    }`,
+                    tx
                 );
 
                 await tx.supplierPayments.update({
@@ -823,12 +826,17 @@ export class SuppliersService {
     // =========================
     // CLEAR CHEQUE BY NUMBER (bulk)
     // =========================
-    async clearChequeByNumber(chequeNumber: string) {
+    async clearChequeByNumber(chequeNumber: string, paymentIds?: string[]) {
         return await this.prisma.$transaction(
             async (tx) => {
+                // Act only on the rows the user clicked. A cheque number can
+                // belong to more than one cheque, so the number alone is not
+                // a safe filter.
                 const rows = await tx.supplierPayments.findMany({
                     where: {
-                        ChequeNumber: chequeNumber,
+                        ...(paymentIds && paymentIds.length > 0
+                            ? { Id: { in: paymentIds } }
+                            : { ChequeNumber: chequeNumber }),
                         PaymentMethod: 'Cheque',
                     },
                     include: { Purchases: true },
@@ -894,7 +902,8 @@ export class SuppliersService {
                             'SUPPLIER_CHEQUE_CLEARED',
                             row.Purchases?.InvoiceNumber || 'N/A',
                             `Cheque cleared for ${row.Purchases?.InvoiceNumber || 'N/A'
-                            } (Cheque #${chequeNumber})`
+                            } (Cheque #${chequeNumber})`,
+                            tx
                         );
 
                         await tx.supplierPayments.update({
@@ -950,12 +959,18 @@ export class SuppliersService {
     // =========================
     // BOUNCE CHEQUE BY NUMBER (bulk)
     // =========================
-    async bounceChequeByNumber(chequeNumber: string, reason?: string) {
+    async bounceChequeByNumber(
+        chequeNumber: string,
+        reason?: string,
+        paymentIds?: string[]
+    ) {
         return await this.prisma.$transaction(
             async (tx) => {
                 const rows = await tx.supplierPayments.findMany({
                     where: {
-                        ChequeNumber: chequeNumber,
+                        ...(paymentIds && paymentIds.length > 0
+                            ? { Id: { in: paymentIds } }
+                            : { ChequeNumber: chequeNumber }),
                         PaymentMethod: 'Cheque',
                     },
                     include: { Purchases: true },
@@ -964,13 +979,6 @@ export class SuppliersService {
                 if (rows.length === 0) {
                     throw new NotFoundException(
                         `No cheque payments found with number ${chequeNumber}`
-                    );
-                }
-
-                const cleared = rows.filter((r) => r.Status === 'Cleared');
-                if (cleared.length > 0) {
-                    throw new BadRequestException(
-                        'Cannot bounce a cleared cheque'
                     );
                 }
 
@@ -983,9 +991,9 @@ export class SuppliersService {
                     );
                 }
 
-                const pending = rows.filter(
-                    (r) => r.Status !== 'Cleared' && r.Status !== 'Bounced'
-                );
+                // A cleared cheque can still be returned by the bank, so a
+                // cleared row is reversed too.
+                const pending = rows.filter((r) => r.Status !== 'Bounced');
 
                 // ✅ Fallback supplier id
                 const fallbackSupplierId =
@@ -996,12 +1004,34 @@ export class SuppliersService {
 
                 let totalReversed = 0;
                 let totalAdvanceReversed = 0;
+                let totalClearedAdvanceReversed = 0;
                 let advanceSupplierId: string | null = null;
                 let invoicesBounced = 0;
 
                 for (const row of pending) {
                     const amount = Number(row.Amount);
+                    const wasCleared = row.Status === 'Cleared';
                     totalReversed += amount;
+
+                    if (wasCleared) {
+                        // Put the cleared money back (the bank did not pay).
+                        // Use the same reference as the clear, so the IN and
+                        // the OUT pair up in the cash book.
+                        const bounceRef = row.PurchaseId
+                            ? row.Purchases?.InvoiceNumber ||
+                            row.ChequeNumber ||
+                            'N/A'
+                            : row.ChequeNumber || 'N/A';
+                        await this.cashLedger.add(
+                            'IN',
+                            amount,
+                            'SUPPLIER_CHEQUE_BOUNCE_REVERSAL',
+                            bounceRef,
+                            `Cleared cheque #${row.ChequeNumber || 'N/A'
+                            } returned`,
+                            tx
+                        );
+                    }
 
                     const isAdvance = row.PurchaseId === null;
 
@@ -1019,7 +1049,11 @@ export class SuppliersService {
                     });
 
                     if (isAdvance) {
-                        totalAdvanceReversed += amount;
+                        if (wasCleared) {
+                            totalClearedAdvanceReversed += amount;
+                        } else {
+                            totalAdvanceReversed += amount;
+                        }
                         const sid = row.SupplierId || fallbackSupplierId;
                         if (sid && !advanceSupplierId) {
                             advanceSupplierId = sid;
@@ -1037,12 +1071,29 @@ export class SuppliersService {
                     }
                 }
 
-                // Reverse PendingAdvance
-                if (totalAdvanceReversed > 0 && advanceSupplierId) {
+                // Reverse pending advance, and cleared advance from the
+                // supplier's available advance.
+                if (
+                    advanceSupplierId &&
+                    (totalAdvanceReversed > 0 || totalClearedAdvanceReversed > 0)
+                ) {
                     await tx.suppliers.update({
                         where: { Id: advanceSupplierId },
                         data: {
-                            PendingAdvance: { decrement: totalAdvanceReversed },
+                            ...(totalAdvanceReversed > 0
+                                ? {
+                                    PendingAdvance: {
+                                        decrement: totalAdvanceReversed,
+                                    },
+                                }
+                                : {}),
+                            ...(totalClearedAdvanceReversed > 0
+                                ? {
+                                    AdvanceBalance: {
+                                        decrement: totalClearedAdvanceReversed,
+                                    },
+                                }
+                                : {}),
                         },
                     });
                 }
@@ -1052,9 +1103,10 @@ export class SuppliersService {
                     rowsBounced: pending.length,
                     invoicesBounced,
                     totalReversed,
-                    advanceReversed: totalAdvanceReversed,
+                    advanceReversed:
+                        totalAdvanceReversed + totalClearedAdvanceReversed,
                     message:
-                        totalAdvanceReversed > 0
+                        totalAdvanceReversed + totalClearedAdvanceReversed > 0
                             ? `Cheque bounced — Rs ${(
                                 totalReversed - totalAdvanceReversed
                             ).toFixed(

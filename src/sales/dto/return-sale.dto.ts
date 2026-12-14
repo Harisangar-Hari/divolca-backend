@@ -1,6 +1,16 @@
 //src/sales/dto/return-sale.dto.ts
 
-import { IsArray, IsOptional, IsString, IsNumber, IsUUID } from "class-validator";
+import {
+    ArrayMinSize,
+    IsArray,
+    IsInt,
+    IsOptional,
+    IsString,
+    IsUUID,
+    Min,
+    ValidateNested,
+} from "class-validator";
+import { Type } from "class-transformer";
 
 
 export class ReturnSaleItemDto {
@@ -10,7 +20,8 @@ export class ReturnSaleItemDto {
     productId!: string;
 
 
-    @IsNumber()
+    @IsInt()
+    @Min(1)
     quantity!: number;
 
 
@@ -35,6 +46,9 @@ export class CreateSaleReturnDto {
 
 
     @IsArray()
+    @ArrayMinSize(1)
+    @ValidateNested({ each: true })
+    @Type(() => ReturnSaleItemDto)
     items!: ReturnSaleItemDto[];
 
 

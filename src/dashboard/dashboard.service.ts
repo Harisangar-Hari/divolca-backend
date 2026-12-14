@@ -13,26 +13,88 @@ export class DashboardService {
 
 
 
+    // A sale is test data when its customer is a test customer, or when any
+    // line holds a test product. The dashboard must not count test data.
+    private notTestSales() {
+        return {
+            AND: [
+                {
+                    OR: [
+                        { CustomerId: null },
+                        { Customers: { IsTestCustomer: false } },
+                    ],
+                },
+                {
+                    SaleItems: {
+                        none: { Products: { IsTestProduct: true } },
+                    },
+                },
+                {
+                    // A fully returned test sale has no items left, so also
+                    // look at what was returned.
+                    NOT: {
+                        SaleReturns: {
+                            some: {
+                                SaleReturnItems: {
+                                    some: { Products: { IsTestProduct: true } },
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        };
+    }
+
     // =====================
     // STATS
     // =====================
 
+    // The start of today in the shop's time zone, as a real UTC instant.
+    // The server can run in UTC while the shop is in Asia/Colombo.
+    private startOfToday(): Date {
+        const timeZone = process.env.APP_TIME_ZONE || 'Asia/Colombo';
+        const now = new Date();
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).formatToParts(now);
+        const part = (type: string) =>
+            parts.find((p) => p.type === type)?.value || '0';
+        const year = Number(part('year'));
+        const month = Number(part('month'));
+        const day = Number(part('day'));
+
+        const zoneName = new Intl.DateTimeFormat('en-US', {
+            timeZone,
+            timeZoneName: 'longOffset',
+        })
+            .formatToParts(now)
+            .find((p) => p.type === 'timeZoneName')?.value;
+        const offset = (zoneName || '').match(/GMT([+-])(\d{2}):(\d{2})/);
+        const offsetMinutes = offset
+            ? (offset[1] === '-' ? -1 : 1) *
+              (Number(offset[2]) * 60 + Number(offset[3]))
+            : 0;
+
+        return new Date(
+            Date.UTC(year, month - 1, day) - offsetMinutes * 60 * 1000
+        );
+    }
+
     async getStats() {
 
 
-        const today = new Date();
-
-        today.setUTCHours(
-            0,
-            0,
-            0,
-            0
-        );
+        const today = this.startOfToday();
 
 
 
         const totalProducts =
-            await this.prisma.products.count();
+            await this.prisma.products.count({
+                where: { IsTestProduct: false }
+            });
 
 
 
@@ -41,11 +103,14 @@ export class DashboardService {
 
 
 
+        // 0 is a normal sale and 3 is a completed sale. 1 and 2 are
+        // returned sales and 4 is cancelled, so they are not revenue here.
         const completedSales =
             await this.prisma.sales.findMany({
 
                 where: {
-                    Status: 0
+                    Status: { in: [0, 3] },
+                    ...this.notTestSales()
                 }
 
             });
@@ -96,6 +161,8 @@ export class DashboardService {
         const products =
             await this.prisma.products.findMany({
 
+                where: { IsTestProduct: false },
+
                 select: {
                     StockQty: true,
                     ReorderLevel: true
@@ -117,7 +184,8 @@ export class DashboardService {
             await this.prisma.products.count({
 
                 where: {
-                    StockQty: 0
+                    StockQty: 0,
+                    IsTestProduct: false
                 }
 
             });
@@ -159,13 +227,17 @@ export class DashboardService {
         const sales =
             await this.prisma.sales.findMany({
 
-                where: {
+                                where: {
+
+                    Status: { notIn: [2, 4] },
+
+                    ...this.notTestSales(),
+
                     CreatedAt: {
                         gte:
                             new Date(
-                                Date.now()
-                                -
-                                7 *
+                                this.startOfToday().getTime() -
+                                6 *
                                 24 *
                                 60 *
                                 60 *
@@ -188,22 +260,9 @@ export class DashboardService {
         for (let i = 6; i >= 0; i--) {
 
 
-            const date =
-                new Date();
-
-
-
-            date.setUTCDate(
-                date.getUTCDate() - i
-            );
-
-
-
-            date.setUTCHours(
-                0,
-                0,
-                0,
-                0
+            const date = new Date(
+                this.startOfToday().getTime() -
+                i * 24 * 60 * 60 * 1000
             );
 
 
@@ -212,9 +271,11 @@ export class DashboardService {
                 sales
                     .filter(
                         sale =>
-                            sale.CreatedAt.toDateString()
-                            ===
-                            date.toDateString()
+                            sale.CreatedAt >= date &&
+                            sale.CreatedAt <
+                                new Date(
+                                    date.getTime() + 24 * 60 * 60 * 1000
+                                )
                     )
                     .reduce(
                         (sum, sale) =>
@@ -230,7 +291,10 @@ export class DashboardService {
                     date.toLocaleDateString(
                         'en-US',
                         {
-                            weekday: 'short'
+                            weekday: 'short',
+                            timeZone:
+                                process.env.APP_TIME_ZONE ||
+                                'Asia/Colombo'
                         }
                     ),
 
@@ -259,6 +323,14 @@ export class DashboardService {
 
         const items =
             await this.prisma.saleItems.findMany({
+
+                where: {
+                    Products: { IsTestProduct: false },
+                    Sales: {
+                        Status: { notIn: [2, 4] },
+                        ...this.notTestSales()
+                    }
+                },
 
                 include: {
                     Products: true
@@ -341,6 +413,8 @@ export class DashboardService {
 
         const products =
             await this.prisma.products.findMany({
+
+                where: { IsTestProduct: false },
 
                 select: {
 

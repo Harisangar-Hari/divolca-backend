@@ -229,6 +229,7 @@ model SaleItems {
   ProductId String   @db.Uuid
   Quantity  Int
   UnitPrice Decimal  @db.Decimal
+  CostPrice Decimal? @db.Decimal
   Total     Decimal  @db.Decimal
   Discount  Decimal  @default(0.0) @db.Decimal
   Products  Products @relation(fields: [ProductId], references: [Id], onDelete: Restrict, onUpdate: NoAction, map: "FK_SaleItems_Products_ProductId")
@@ -270,7 +271,7 @@ model SaleReturns {
 
 model Sales {
   Id                    String                  @id(map: "PK_Sales") @db.Uuid
-  InvoiceNumber         String
+  InvoiceNumber         String                  @unique
   TotalAmount           Decimal                 @db.Decimal
   CreatedAt             DateTime                @db.Timestamptz(6)
   Status                Int                     @default(0)

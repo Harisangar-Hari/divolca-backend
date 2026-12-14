@@ -12,6 +12,117 @@ export class CashDashboardService {
         private prisma: PrismaService,
     ) { }
 
+    // A sale is test data when its customer is a test customer, or when any
+    // line holds a test product. Test data stays out of the cash report.
+    private notTestSales() {
+        return {
+            AND: [
+                {
+                    OR: [
+                        { CustomerId: null },
+                        { Customers: { IsTestCustomer: false } },
+                    ],
+                },
+                {
+                    SaleItems: {
+                        none: { Products: { IsTestProduct: true } },
+                    },
+                },
+                {
+                    // A fully returned test sale has no items left, so also
+                    // look at what was returned.
+                    NOT: {
+                        SaleReturns: {
+                            some: {
+                                SaleReturnItems: {
+                                    some: { Products: { IsTestProduct: true } },
+                                },
+                            },
+                        },
+                    },
+                },
+            ],
+        };
+    }
+
+    // Invoice numbers and cheque numbers that belong to test sales or test
+    // purchases. Cash rows that point to one of them are test data.
+    private async testReferenceIds(): Promise<string[]> {
+        const testSales = await this.prisma.sales.findMany({
+            where: { NOT: this.notTestSales() },
+            select: { Id: true, InvoiceNumber: true, CustomerId: true },
+        });
+        const testSaleIds = testSales.map((s) => s.Id);
+        const testCustomerIds = [
+            ...new Set(
+                testSales.map((s) => s.CustomerId).filter(Boolean) as string[],
+            ),
+        ];
+
+        const testPurchases = await this.prisma.purchases.findMany({
+            where: {
+                OR: [
+                    { Suppliers: { IsTestSupplier: true } },
+                    {
+                        PurchaseItems: {
+                            some: { Products: { IsTestProduct: true } },
+                        },
+                    },
+                ],
+            },
+            select: { Id: true, InvoiceNumber: true, SupplierId: true },
+        });
+        const testPurchaseIds = testPurchases.map((p) => p.Id);
+        const testSupplierIds = [
+            ...new Set(
+                testPurchases
+                    .map((p) => p.SupplierId)
+                    .filter(Boolean) as string[],
+            ),
+        ];
+
+        const creditCheques = await this.prisma.creditPayments.findMany({
+            where: {
+                PaymentMethod: 'cheque',
+                Reference: { not: null },
+                OR: [
+                    ...(testSaleIds.length > 0
+                        ? [{ SaleId: { in: testSaleIds } }]
+                        : []),
+                    ...(testCustomerIds.length > 0
+                        ? [{ CustomerId: { in: testCustomerIds } }]
+                        : []),
+                ],
+            },
+            select: { Reference: true },
+        });
+
+        const supplierCheques = await this.prisma.supplierPayments.findMany({
+            where: {
+                PaymentMethod: 'Cheque',
+                ChequeNumber: { not: null },
+                OR: [
+                    ...(testPurchaseIds.length > 0
+                        ? [{ PurchaseId: { in: testPurchaseIds } }]
+                        : []),
+                    ...(testSupplierIds.length > 0
+                        ? [{ SupplierId: { in: testSupplierIds } }]
+                        : []),
+                ],
+            },
+            select: { ChequeNumber: true },
+        });
+
+        return [
+            ...new Set([
+                ...testSales.map((s) => s.InvoiceNumber),
+                ...testPurchases.map((p) => p.InvoiceNumber),
+                ...creditCheques.map((c) => c.Reference as string),
+                ...supplierCheques.map((s) => s.ChequeNumber as string),
+            ]),
+        ];
+    }
+
     async getDaily(date: Date) {
         // Convert to UTC to handle timezones correctly
         const utcDate = new Date(
@@ -26,6 +137,11 @@ export class CashDashboardService {
         const end = new Date(start);
         end.setUTCDate(end.getUTCDate() + 1);
 
+        // Reference numbers of every test record, not only the records made
+        // today. A payment today can point to a test invoice made weeks ago,
+        // and that money must stay out of the drawer totals too.
+        const testInvoices = await this.testReferenceIds();
+
         // ============================================================
         // 1. GET CASH LEDGER ENTRIES (Manual cash + Physical drawer)
         // ============================================================
@@ -35,6 +151,14 @@ export class CashDashboardService {
                     gte: start,
                     lt: end,
                 },
+                ...(testInvoices.length > 0
+                    ? {
+                        OR: [
+                            { ReferenceId: null },
+                            { ReferenceId: { notIn: testInvoices } },
+                        ],
+                    }
+                    : {}),
             },
             orderBy: {
                 Date: 'asc',
@@ -66,6 +190,7 @@ export class CashDashboardService {
                             lt: end,
                         },
                         paymentMode: 'cash',
+                        ...this.notTestSales(),
                     },
                 }),
                 // Card Sales
@@ -77,6 +202,7 @@ export class CashDashboardService {
                             lt: end,
                         },
                         paymentMode: 'card',
+                        ...this.notTestSales(),
                     },
                 }),
                 // Credit Sales
@@ -88,6 +214,7 @@ export class CashDashboardService {
                             lt: end,
                         },
                         paymentMode: 'credit',
+                        ...this.notTestSales(),
                     },
                 }),
             ]);

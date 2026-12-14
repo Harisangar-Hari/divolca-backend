@@ -68,6 +68,7 @@ export class CustomersService {
         LoyaltyPoints: true,
         LoyaltyTier: true,
         IsBlocked: true,
+        IsTestCustomer: true,
         Sales: {
           where: {
             BalanceAmount: {
@@ -116,6 +117,7 @@ export class CustomersService {
         LoyaltyPoints: customer.LoyaltyPoints,
         LoyaltyTier: customer.LoyaltyTier,
         IsBlocked: customer.IsBlocked,
+        IsTestCustomer: customer.IsTestCustomer,
         TotalPurchases: totalPurchases,
         TotalPaid: totalPaid,
         TotalBalance: totalBalance,
@@ -232,6 +234,10 @@ export class CustomersService {
       }
     }
 
+    // Default credit limit for a new customer. A caller can still set a
+    // different limit.
+    const creditLimit = dto.CreditLimit ?? 1000000;
+
     const customer = await this.prisma.customers.create({
       data: {
         Id: crypto.randomUUID(),
@@ -246,9 +252,9 @@ export class CustomersService {
         PostalCode: dto.PostalCode || null,
         Country: dto.Country || 'Bangladesh',
         AlternativePhone: dto.AlternativePhone || null,
-        CreditLimit: dto.CreditLimit || 0,
+        CreditLimit: creditLimit,
         CreditBalance: 0,
-        AvailableCredit: dto.CreditLimit || 0,
+        AvailableCredit: creditLimit,
         CompanyName: dto.CompanyName || null,
         TaxNumber: dto.TaxNumber || null,
         CustomerType: dto.CustomerType || CustomerType.RETAIL,
@@ -331,6 +337,10 @@ export class CustomersService {
         Country: dto.Country ?? customer.Country,
         AlternativePhone: dto.AlternativePhone ?? customer.AlternativePhone,
         CreditLimit: dto.CreditLimit !== undefined ? dto.CreditLimit : customer.CreditLimit,
+        AvailableCredit:
+          dto.CreditLimit !== undefined
+            ? dto.CreditLimit - Number(customer.CreditBalance)
+            : customer.AvailableCredit,
         CompanyName: dto.CompanyName ?? customer.CompanyName,
         TaxNumber: dto.TaxNumber ?? customer.TaxNumber,
         CustomerType: dto.CustomerType ?? customer.CustomerType,
@@ -479,6 +489,18 @@ export class CustomersService {
       throw new BadRequestException('No outstanding credit found');
     }
 
+    // A payment bigger than the debt must stop here. The loop below can only
+    // book what is owed, so the rest would be lost without a record.
+    const totalOutstanding = unpaidSales.reduce(
+      (sum, s) => sum + Number(s.BalanceAmount),
+      0
+    );
+    if (dto.amount > totalOutstanding + 0.01) {
+      throw new BadRequestException(
+        `Amount ${dto.amount} is more than the outstanding credit ${totalOutstanding.toFixed(2)}`
+      );
+    }
+
     let totalPaid = 0;
 
     for (const sale of unpaidSales) {
@@ -513,6 +535,9 @@ export class CustomersService {
           where: { Id: customer.Id },
           data: {
             CreditBalance: { decrement: pay },
+            // AvailableCredit = CreditLimit - CreditBalance, so a payment
+            // raises it by the same amount. Keep the two in step.
+            AvailableCredit: { increment: pay },
             LastPaymentDate: new Date()
           }
         }),
