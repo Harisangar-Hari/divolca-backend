@@ -364,8 +364,27 @@ export class ReportsService {
         const doc = new PDFDocument({
             size: 'A4',
             layout: 'landscape',
-            margins: { top: 30, bottom: 30, left: 30, right: 30 }
+            margins: { top: 30, bottom: 30, left: 30, right: 30 },
+            bufferPages: true,
         });
+
+        // Money with 2 decimals and thousands commas
+        const money = (value: unknown) =>
+            Number(value || 0).toLocaleString('en-US', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+            });
+
+        // Shorten text so it never spills into the next column
+        const fit = (value: unknown, maxWidth: number) => {
+            const text = String(value ?? '-');
+            if (doc.widthOfString(text) <= maxWidth) return text;
+            let cut = text;
+            while (cut.length > 1 && doc.widthOfString(`${cut}...`) > maxWidth) {
+                cut = cut.slice(0, -1);
+            }
+            return `${cut}...`;
+        };
 
         // Create a promise to handle the PDF generation
         return new Promise((resolve, reject) => {
@@ -412,28 +431,30 @@ export class ReportsService {
                 // ============================
                 // Build the PDF Content
                 // ============================
+                const pageWidth = doc.page.width;
+                const pageHeight = doc.page.height;
+                const left = 30;
+                const right = pageWidth - 30;
+                const contentWidth = right - left;
 
                 // Header
                 doc.fontSize(20);
                 doc.font('Helvetica-Bold');
                 doc.fillColor('#0B6E4F');
-                doc.text('Stock In Hand Report', { align: 'center' });
-                doc.moveDown(0.5);
+                doc.text('Stock In Hand Report', left, 30, { width: contentWidth, align: 'center' });
 
                 // Date
                 doc.fontSize(10);
                 doc.font('Helvetica');
                 doc.fillColor('#666666');
-                const now = new Date();
-                const dateStr = now.toLocaleString('en-US', {
+                const dateStr = new Date().toLocaleString('en-US', {
                     year: 'numeric',
                     month: 'long',
                     day: 'numeric',
                     hour: '2-digit',
-                    minute: '2-digit'
+                    minute: '2-digit',
                 });
-                doc.text(`Generated: ${dateStr}`, { align: 'center' });
-                doc.moveDown(1);
+                doc.text(`Generated: ${dateStr}`, left, doc.y + 4, { width: contentWidth, align: 'center' });
 
                 // Summary
                 const totalItems = products.length;
@@ -441,157 +462,167 @@ export class ReportsService {
                 const totalValue = products.reduce((sum, p) => sum + Number(p.Amount || 0), 0);
                 const lowStockItems = products.filter((p) => p.Status === 'LOW_STOCK').length;
 
-                doc.fontSize(10);
+                // Table columns. The widths add up to the full page width.
+                const columns = {
+                    name: 220,
+                    barcode: 96,
+                    sku: 62,
+                    qty: 40,
+                    unit: 44,
+                    cost: 84,
+                    sell: 84,
+                    value: 92,
+                    status: 60,
+                };
+                const tableWidth = Object.values(columns).reduce((a, b) => a + b, 0);
+                const xStart = left;
+
+                // Summary row: all four values share one baseline
+                const summaryY = doc.y + 14;
+                doc.fontSize(9);
                 doc.font('Helvetica');
                 doc.fillColor('#000000');
-                doc.text(`Total Items: ${totalItems}`, 30, doc.y);
-                doc.text(`Total Quantity: ${totalQuantity}`, 200, doc.y - 12);
-                doc.text(`Total Value: LKR ${totalValue.toFixed(2)}`, 370, doc.y - 12);
-                doc.text(`Low Stock Items: ${lowStockItems}`, 540, doc.y - 12);
-                doc.moveDown(1);
+                doc.text(`Total Items: ${totalItems}`, xStart, summaryY, { width: 176, lineBreak: false });
+                doc.text(`Total Quantity: ${totalQuantity}`, xStart + 176, summaryY, { width: 196, lineBreak: false });
+                doc.text(`Total Value: LKR ${money(totalValue)}`, xStart + 372, summaryY, { width: 236, lineBreak: false });
+                doc.text(`Low Stock: ${lowStockItems}`, xStart + 608, summaryY, { width: tableWidth - 608, lineBreak: false });
 
-                // Table Headers
-                const startX = 30;
-                let currentY = doc.y + 10;
-                const rowHeight = 18;
-                const colWidths = {
-                    name: 70,
-                    barcode: 45,
-                    sku: 40,
-                    qty: 25,
-                    unit: 25,
-                    costPrice: 35,
-                    sellPrice: 35,
-                    totalValue: 40,
-                    status: 30,
-                };
+                const pad = 4;
+                const rowHeight = 16;
+                const headerHeight = 18;
+                const bottomLimit = pageHeight - 46; // keep room for the footer
 
-                // Calculate table width
-                const tableWidth = Object.values(colWidths).reduce((a, b) => a + b, 0);
-                const xStart = (doc.page.width - tableWidth) / 2;
-
-                // Draw header background
-                let xPos = xStart;
-                doc.rect(xStart, currentY, tableWidth, rowHeight)
-                    .fill('#0B6E4F');
-
-                // Header text
-                doc.fontSize(8);
-                doc.font('Helvetica-Bold');
-                doc.fillColor('#FFFFFF');
-
-                const headers = [
-                    { text: 'Item Name', width: colWidths.name },
-                    { text: 'Barcode', width: colWidths.barcode },
-                    { text: 'SKU', width: colWidths.sku },
-                    { text: 'QTY', width: colWidths.qty },
-                    { text: 'Unit', width: colWidths.unit },
-                    { text: 'Cost Price', width: colWidths.costPrice },
-                    { text: 'Sell Price', width: colWidths.sellPrice },
-                    { text: 'Total Value', width: colWidths.totalValue },
-                    { text: 'Status', width: colWidths.status },
+                const cols: { key: string; label: string; width: number; align: 'left' | 'center' | 'right' }[] = [
+                    { key: 'name', label: 'Item Name', width: columns.name, align: 'left' },
+                    { key: 'barcode', label: 'Barcode', width: columns.barcode, align: 'left' },
+                    { key: 'sku', label: 'SKU', width: columns.sku, align: 'left' },
+                    { key: 'qty', label: 'QTY', width: columns.qty, align: 'right' },
+                    { key: 'unit', label: 'Unit', width: columns.unit, align: 'center' },
+                    { key: 'cost', label: 'Cost (LKR)', width: columns.cost, align: 'right' },
+                    { key: 'sell', label: 'Sell (LKR)', width: columns.sell, align: 'right' },
+                    { key: 'value', label: 'Value (LKR)', width: columns.value, align: 'right' },
+                    { key: 'status', label: 'Status', width: columns.status, align: 'center' },
                 ];
 
-                xPos = xStart;
-                headers.forEach((header) => {
-                    doc.text(header.text, xPos + 3, currentY + 4, {
-                        width: header.width - 6,
-                        align: 'center'
+                // Draw one cell so the text always sits inside its own column
+                const drawCell = (
+                    text: string,
+                    x: number,
+                    width: number,
+                    align: 'left' | 'center' | 'right',
+                    y: number,
+                ) => {
+                    const textWidth = doc.widthOfString(text);
+                    let textX = x + pad;
+                    if (align === 'right') {
+                        textX = x + width - pad - textWidth;
+                    } else if (align === 'center') {
+                        textX = x + (width - textWidth) / 2;
+                    }
+                    doc.text(text, textX, y, { lineBreak: false });
+                };
+
+                let y = summaryY + 26;
+                let pageTop = y;
+
+                const drawHeaderRow = () => {
+                    doc.rect(xStart, y, tableWidth, headerHeight).fill('#0B6E4F');
+                    doc.fontSize(7.5);
+                    doc.font('Helvetica-Bold');
+                    doc.fillColor('#FFFFFF');
+                    let x = xStart;
+                    cols.forEach((col) => {
+                        drawCell(col.label, x, col.width, col.align, y + 6);
+                        x += col.width;
                     });
-                    xPos += header.width;
-                });
+                    y += headerHeight;
+                };
 
-                currentY += rowHeight;
+                // Close the table on the current page with column lines and a border
+                const drawTableFrame = (fromY: number, toY: number) => {
+                    doc.strokeColor('#C7D2E5');
+                    doc.lineWidth(0.5);
+                    let x = xStart;
+                    cols.forEach((col) => {
+                        x += col.width;
+                        if (x < xStart + tableWidth - 0.5) {
+                            doc.moveTo(x, fromY).lineTo(x, toY).stroke();
+                        }
+                    });
+                    doc.rect(xStart, fromY, tableWidth, Math.max(toY - fromY, 1)).stroke();
+                };
 
-                // Draw rows
-                doc.fontSize(7);
+                drawHeaderRow();
                 doc.font('Helvetica');
-                doc.fillColor('#000000');
+                doc.fontSize(7);
 
                 products.forEach((product, index) => {
-                    // Check for page break
-                    if (currentY > doc.page.height - 50) {
+                    // Page break
+                    if (y + rowHeight > bottomLimit) {
+                        drawTableFrame(pageTop, y);
                         doc.addPage();
-                        currentY = 30;
-
-                        // Redraw header on new page
-                        doc.rect(xStart, currentY, tableWidth, rowHeight)
-                            .fill('#0B6E4F');
-                        doc.fontSize(8);
-                        doc.font('Helvetica-Bold');
-                        doc.fillColor('#FFFFFF');
-
-                        xPos = xStart;
-                        headers.forEach((header) => {
-                            doc.text(header.text, xPos + 3, currentY + 4, {
-                                width: header.width - 6,
-                                align: 'center'
-                            });
-                            xPos += header.width;
-                        });
-
-                        currentY += rowHeight;
-                        doc.fontSize(7);
+                        pageTop = 30;
+                        y = 30;
+                        drawHeaderRow();
                         doc.font('Helvetica');
-                        doc.fillColor('#000000');
+                        doc.fontSize(7);
                     }
 
                     // Alternating row colors
                     if (index % 2 === 0) {
-                        doc.rect(xStart, currentY, tableWidth, rowHeight)
-                            .fill('#F3F4F6');
+                        doc.rect(xStart, y, tableWidth, rowHeight).fill('#F3F4F6');
                     }
 
-                    // Row data
-                    const rowData = [
-                        { text: product.Name || '-', width: colWidths.name, align: 'left' },
-                        { text: product.Barcode || '-', width: colWidths.barcode, align: 'center' },
-                        { text: product.SKU || '-', width: colWidths.sku, align: 'center' },
-                        { text: String(product.StockQty || 0), width: colWidths.qty, align: 'center' },
-                        { text: product.Unit || 'pcs', width: colWidths.unit, align: 'center' },
-                        { text: `LKR ${Number(product.CostPrice || 0).toFixed(2)}`, width: colWidths.costPrice, align: 'right' },
-                        { text: `LKR ${Number(product.Price || 0).toFixed(2)}`, width: colWidths.sellPrice, align: 'right' },
-                        { text: `LKR ${Number(product.Amount || 0).toFixed(2)}`, width: colWidths.totalValue, align: 'right' },
-                        { text: product.Status === 'LOW_STOCK' ? '⚠️ Low' : '✅ OK', width: colWidths.status, align: 'center' },
-                    ];
+                    const isLow = product.Status === 'LOW_STOCK';
+                    const cells: Record<string, string> = {
+                        name: fit(product.Name || '-', columns.name - pad * 2),
+                        barcode: fit(product.Barcode || '-', columns.barcode - pad * 2),
+                        sku: fit(product.SKU || '-', columns.sku - pad * 2),
+                        qty: String(product.StockQty ?? 0),
+                        unit: fit(product.Unit || 'pcs', columns.unit - pad * 2),
+                        cost: money(product.CostPrice),
+                        sell: money(product.Price),
+                        value: money(product.Amount),
+                        status: isLow ? 'LOW' : 'OK',
+                    };
 
-                    doc.fillColor('#000000');
-                    xPos = xStart;
-                    rowData.forEach((cell) => {
-                        doc.text(cell.text, xPos + 3, currentY + 3, {
-                            width: cell.width - 6,
-                            align: cell.align as any
-                        });
-                        xPos += cell.width;
+                    let x = xStart;
+                    cols.forEach((col) => {
+                        doc.fillColor(col.key === 'status' && isLow ? '#B91C1C' : '#000000');
+                        drawCell(cells[col.key], x, col.width, col.align, y + 5);
+                        x += col.width;
                     });
 
-                    currentY += rowHeight;
+                    y += rowHeight;
                 });
 
-                // Draw table border
-                doc.rect(xStart, doc.y - currentY + 1, tableWidth, currentY - (doc.y - currentY + 1))
-                    .stroke();
+                drawTableFrame(pageTop, y);
 
-                // Footer
-                const pageCount = doc.bufferedPageRange().count;
-                doc.fontSize(8);
-                doc.font('Helvetica');
-                doc.fillColor('#999999');
-                doc.text(
-                    `Generated by Karrali POS | Page 1 of ${pageCount}`,
-                    doc.page.width / 2,
-                    doc.page.height - 20,
-                    { align: 'center' }
-                );
+                // Footer on every page, with the correct page numbers
+                const range = doc.bufferedPageRange();
+                const totalPages = range.count;
+                for (let i = 0; i < totalPages; i++) {
+                    doc.switchToPage(range.start + i);
+                    doc.page.margins.bottom = 0;
+                    doc.fontSize(8);
+                    doc.font('Helvetica');
+                    doc.fillColor('#888888');
+                    doc.text(
+                        `Generated by Karrali POS | Page ${i + 1} of ${totalPages}`,
+                        left,
+                        pageHeight - 24,
+                        { width: contentWidth, align: 'center', lineBreak: false },
+                    );
+                }
 
                 // Finalize the PDF
                 doc.end();
-
             } catch (error) {
                 reject(error);
             }
         });
     }
+
     // ============================
     // SALES REPORT
     // ============================
