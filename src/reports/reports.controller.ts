@@ -108,6 +108,176 @@ export class ReportsController {
         }
     }
 
+    // ============================
+    // PDF EXPORTS (one per report)
+    // ============================
+    private async sendPDF(res: Response, make: () => Promise<PDFResult>) {
+        try {
+            const result = await make();
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+            res.setHeader('Content-Length', result.buffer.length);
+            res.setHeader('Cache-Control', 'no-cache');
+            res.end(result.buffer);
+        } catch (error: unknown) {
+            console.error('PDF generation error:', error);
+            if (error instanceof Error) {
+                res.status(500).json({ message: 'Failed to generate PDF', error: error.message });
+            } else {
+                res.status(500).json({ message: 'Failed to generate PDF', error: 'An unknown error occurred' });
+            }
+        }
+    }
+
+    @Post('export/sales-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export sales report to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportSalesToPDF(
+        @Body() filters: { startDate?: string; endDate?: string; paymentMode?: string },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportSalesToPDF({
+                startDate: filters.startDate ? new Date(filters.startDate) : undefined,
+                endDate: filters.endDate ? new Date(filters.endDate) : undefined,
+                paymentMode: filters.paymentMode,
+            }),
+        );
+    }
+
+    @Post('export/purchase-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export purchase report to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportPurchaseToPDF(
+        @Body() filters: { startDate?: string; endDate?: string },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportPurchaseToPDF({
+                startDate: filters.startDate ? new Date(filters.startDate) : undefined,
+                endDate: filters.endDate ? new Date(filters.endDate) : undefined,
+            }),
+        );
+    }
+
+    @Post('export/customer-aging-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export customer aging summary to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportCustomerAgingToPDF(
+        @Body() filters: { search?: string; customerType?: string },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportCustomerAgingToPDF({
+                search: filters?.search,
+                customerType: filters?.customerType,
+            }),
+        );
+    }
+
+    @Post('export/outstanding-invoices-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export outstanding invoices to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportOutstandingInvoicesToPDF(
+        @Body() filters: { search?: string; bucket?: string },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportOutstandingInvoicesToPDF({
+                search: filters?.search,
+                bucket: filters?.bucket,
+            }),
+        );
+    }
+
+    @Post('export/profit-loss-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export profit and loss report to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportProfitLossToPDF(
+        @Body() filters: { startDate?: string; endDate?: string },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportProfitLossToPDF({
+                startDate: filters.startDate ? new Date(filters.startDate) : undefined,
+                endDate: filters.endDate ? new Date(filters.endDate) : undefined,
+            }),
+        );
+    }
+
+    @Post('export/credit-cheques-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export credit customer cheque report to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportCreditChequesToPDF(
+        @Body() filters: {
+            startDate?: string;
+            endDate?: string;
+            month?: string;
+            status?: string;
+            search?: string;
+        },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportChequeReportToPDF('credit', {
+                startDate: filters?.startDate ? new Date(filters.startDate) : undefined,
+                endDate: filters?.endDate ? new Date(filters.endDate) : undefined,
+                month: filters?.month,
+                status: filters?.status,
+                search: filters?.search,
+            }),
+        );
+    }
+
+    @Post('export/supplier-cheques-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export supplier cheque report to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportSupplierChequesToPDF(
+        @Body() filters: {
+            startDate?: string;
+            endDate?: string;
+            month?: string;
+            status?: string;
+            search?: string;
+        },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportChequeReportToPDF('supplier', {
+                startDate: filters?.startDate ? new Date(filters.startDate) : undefined,
+                endDate: filters?.endDate ? new Date(filters.endDate) : undefined,
+                month: filters?.month,
+                status: filters?.status,
+                search: filters?.search,
+            }),
+        );
+    }
+
+    @Post('export/cash-flow-pdf')
+    @Permissions('canExportReports')
+    @ApiOperation({ summary: 'Export cash flow report to PDF' })
+    @HttpCode(HttpStatus.OK)
+    async exportCashFlowToPDF(
+        @Body() filters: { startDate?: string; endDate?: string; category?: string; search?: string },
+        @Res() res: Response,
+    ) {
+        return this.sendPDF(res, () =>
+            this.reportsService.exportCashFlowToPDF({
+                startDate: filters?.startDate ? new Date(filters.startDate) : undefined,
+                endDate: filters?.endDate ? new Date(filters.endDate) : undefined,
+                category: filters?.category,
+                search: filters?.search,
+            }),
+        );
+    }
+
     @Get('sales')
     @Permissions('canViewReports')
     @ApiOperation({ summary: 'Get sales report' })

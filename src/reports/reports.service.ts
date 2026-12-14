@@ -5,6 +5,7 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import * as XLSX from 'xlsx';
 import PDFDocument from 'pdfkit';
+import { renderTablePDF } from './report-pdf.util';
 
 interface StockFilterOptions {
     categoryId?: string;
@@ -1746,6 +1747,553 @@ export class ReportsService {
                 Reason: reason,
             },
         };
+    }
+
+    // ============================
+    // PDF EXPORTS
+    // Every report PDF uses one layout: full page width, fixed columns,
+    // money with 2 decimals, header and footer on every page.
+    // ============================
+    private pdfMoney(value: unknown) {
+        const amount = Number(value || 0);
+        // Round first so a tiny negative value cannot print as "-0.00"
+        const rounded = Math.round(amount * 100) / 100;
+        return (rounded === 0 ? 0 : rounded).toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+        });
+    }
+
+    private pdfDate(value: unknown) {
+        if (!value) return '-';
+        const date = new Date(value as string | Date);
+        if (Number.isNaN(date.getTime())) return '-';
+        return date.toLocaleDateString('en-GB', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+        });
+    }
+
+    private pdfFile(buffer: Buffer, name: string): PDFResult {
+        const stamp = new Date().toISOString().split('T')[0];
+        return {
+            buffer,
+            filename: `${name}_${stamp}.pdf`,
+            contentType: 'application/pdf',
+        };
+    }
+
+    private pdfPeriod(startDate?: Date, endDate?: Date, extra?: string) {
+        const parts: string[] = [];
+        if (startDate && endDate) {
+            parts.push(`Period: ${this.pdfDate(startDate)} to ${this.pdfDate(endDate)}`);
+        } else if (startDate) {
+            parts.push(`From: ${this.pdfDate(startDate)}`);
+        } else if (endDate) {
+            parts.push(`Until: ${this.pdfDate(endDate)}`);
+        } else {
+            parts.push('Period: all dates');
+        }
+        if (extra) parts.push(extra);
+        return parts.join('  |  ');
+    }
+
+    // ============================
+    // SALES REPORT PDF
+    // ============================
+    async exportSalesToPDF(filters: DateFilterOptions): Promise<PDFResult> {
+        const sales = await this.getSalesReport(filters);
+
+        const rows = sales.map((sale) => [
+            sale.InvoiceNumber || '-',
+            this.pdfDate(sale.CreatedAt),
+            sale.CustomerName || 'Walk-in Customer',
+            sale.CustomerPhone || '-',
+            this.pdfMoney(sale.TotalAmount),
+            this.pdfMoney(sale.PaidAmount),
+            this.pdfMoney(sale.BalanceAmount),
+            (sale.PaymentMode || '-').toUpperCase(),
+        ]);
+
+        const total = sales.reduce((sum, sale) => sum + Number(sale.TotalAmount || 0), 0);
+        const paid = sales.reduce((sum, sale) => sum + Number(sale.PaidAmount || 0), 0);
+        const balance = sales.reduce((sum, sale) => sum + Number(sale.BalanceAmount || 0), 0);
+
+        const buffer = await renderTablePDF({
+            title: 'Sales Report',
+            subtitle: this.pdfPeriod(
+                filters.startDate,
+                filters.endDate,
+                filters.paymentMode ? `Payment: ${filters.paymentMode.toUpperCase()}` : undefined,
+            ),
+            summary: [
+                `Sales: ${sales.length}`,
+                `Total: LKR ${this.pdfMoney(total)}`,
+                `Paid: LKR ${this.pdfMoney(paid)}`,
+                `Balance: LKR ${this.pdfMoney(balance)}`,
+            ],
+            columns: [
+                { label: 'Invoice', weight: 1.1 },
+                { label: 'Date', weight: 1 },
+                { label: 'Customer', weight: 2.1 },
+                { label: 'Phone', weight: 1.1 },
+                { label: 'Total (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Paid (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Balance (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Payment', weight: 0.9, align: 'center' },
+            ],
+            rows,
+            footerRows: [
+                [
+                    'TOTAL',
+                    '',
+                    '',
+                    '',
+                    this.pdfMoney(total),
+                    this.pdfMoney(paid),
+                    this.pdfMoney(balance),
+                    '',
+                ],
+            ],
+            emptyText: 'No sales found',
+        });
+
+        return this.pdfFile(buffer, 'Sales_Report');
+    }
+
+    // ============================
+    // PURCHASE REPORT PDF
+    // ============================
+    async exportPurchaseToPDF(filters: DateFilterOptions): Promise<PDFResult> {
+        const purchases = await this.getPurchaseReport(filters);
+
+        const rows = purchases.map((purchase) => [
+            purchase.PurchaseNumber || '-',
+            purchase.InvoiceNumber || '-',
+            this.pdfDate(purchase.PurchaseDate),
+            purchase.SupplierName || 'Unknown',
+            purchase.SupplierPhone || '-',
+            this.pdfMoney(purchase.GrandTotal),
+            this.pdfMoney(purchase.PaidAmount),
+            this.pdfMoney(purchase.BalanceAmount),
+        ]);
+
+        const total = purchases.reduce((sum, row) => sum + Number(row.GrandTotal || 0), 0);
+        const paid = purchases.reduce((sum, row) => sum + Number(row.PaidAmount || 0), 0);
+        const balance = purchases.reduce((sum, row) => sum + Number(row.BalanceAmount || 0), 0);
+
+        const buffer = await renderTablePDF({
+            title: 'Purchase Report',
+            subtitle: this.pdfPeriod(filters.startDate, filters.endDate),
+            summary: [
+                `Purchases: ${purchases.length}`,
+                `Total: LKR ${this.pdfMoney(total)}`,
+                `Paid: LKR ${this.pdfMoney(paid)}`,
+                `Balance: LKR ${this.pdfMoney(balance)}`,
+            ],
+            columns: [
+                { label: 'Purchase No', weight: 1.1 },
+                { label: 'Invoice No', weight: 1.1 },
+                { label: 'Date', weight: 1 },
+                { label: 'Supplier', weight: 2.1 },
+                { label: 'Phone', weight: 1.1 },
+                { label: 'Total (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Paid (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Balance (LKR)', weight: 1.3, align: 'right' },
+            ],
+            rows,
+            footerRows: [
+                [
+                    'TOTAL',
+                    '',
+                    '',
+                    '',
+                    '',
+                    this.pdfMoney(total),
+                    this.pdfMoney(paid),
+                    this.pdfMoney(balance),
+                ],
+            ],
+            emptyText: 'No purchases found',
+        });
+
+        return this.pdfFile(buffer, 'Purchase_Report');
+    }
+
+    // ============================
+    // CUSTOMER AGING SUMMARY PDF
+    // ============================
+    async exportCustomerAgingToPDF(options: { search?: string; customerType?: string } = {}): Promise<PDFResult> {
+        const report = await this.getCustomerAging();
+        const search = (options.search || '').trim().toLowerCase();
+        const type = (options.customerType || 'ALL').toUpperCase();
+
+        const customers = report.customers.filter((customer) => {
+            if (type && type !== 'ALL' && customer.CustomerType !== type) return false;
+            if (!search) return true;
+            return (
+                (customer.CustomerName || '').toLowerCase().includes(search) ||
+                (customer.CustomerPhone || '').includes(search) ||
+                (customer.CustomerEmail || '').toLowerCase().includes(search) ||
+                (customer.CustomerAddress || '').toLowerCase().includes(search)
+            );
+        });
+
+        const totals = {
+            days0to30: 0,
+            days31to60: 0,
+            days61to90: 0,
+            days91to120: 0,
+            days121to150: 0,
+            days151plus: 0,
+            TotalOutstanding: 0,
+        };
+
+        const rows = customers.map((customer) => {
+            totals.days0to30 += Number(customer.days0to30 || 0);
+            totals.days31to60 += Number(customer.days31to60 || 0);
+            totals.days61to90 += Number(customer.days61to90 || 0);
+            totals.days91to120 += Number(customer.days91to120 || 0);
+            totals.days121to150 += Number(customer.days121to150 || 0);
+            totals.days151plus += Number(customer.days151plus || 0);
+            totals.TotalOutstanding += Number(customer.TotalOutstanding || 0);
+
+            return [
+                customer.CustomerName || '-',
+                customer.CustomerPhone || '-',
+                customer.CustomerType || '-',
+                this.pdfMoney(customer.days0to30),
+                this.pdfMoney(customer.days31to60),
+                this.pdfMoney(customer.days61to90),
+                this.pdfMoney(customer.days91to120),
+                this.pdfMoney(customer.days121to150),
+                this.pdfMoney(customer.days151plus),
+                this.pdfMoney(customer.TotalOutstanding),
+            ];
+        });
+
+        const buffer = await renderTablePDF({
+            title: 'Customer Aging Summary',
+            subtitle: `Customers with outstanding balances${type && type !== 'ALL' ? `  |  Type: ${type}` : ''}${search ? `  |  Search: ${options.search}` : ''}`,
+            summary: [
+                `Customers: ${customers.length}`,
+                `Total Outstanding: LKR ${this.pdfMoney(totals.TotalOutstanding)}`,
+                `Over 90 Days: LKR ${this.pdfMoney(totals.days91to120 + totals.days121to150 + totals.days151plus)}`,
+                `Critical (151+): LKR ${this.pdfMoney(totals.days151plus)}`,
+            ],
+            columns: [
+                { label: 'Customer', weight: 2 },
+                { label: 'Phone', weight: 1.05 },
+                { label: 'Type', weight: 0.95 },
+                { label: '0-30', weight: 1, align: 'right' },
+                { label: '31-60', weight: 1, align: 'right' },
+                { label: '61-90', weight: 1, align: 'right' },
+                { label: '91-120', weight: 1, align: 'right' },
+                { label: '121-150', weight: 1, align: 'right' },
+                { label: '151+', weight: 1, align: 'right' },
+                { label: 'Total (LKR)', weight: 1.25, align: 'right' },
+            ],
+            rows,
+            footerRows: [
+                [
+                    'GRAND TOTAL',
+                    '',
+                    '',
+                    this.pdfMoney(totals.days0to30),
+                    this.pdfMoney(totals.days31to60),
+                    this.pdfMoney(totals.days61to90),
+                    this.pdfMoney(totals.days91to120),
+                    this.pdfMoney(totals.days121to150),
+                    this.pdfMoney(totals.days151plus),
+                    this.pdfMoney(totals.TotalOutstanding),
+                ],
+            ],
+            emptyText: 'No customers with outstanding balances',
+        });
+
+        return this.pdfFile(buffer, 'Customer_Aging_Summary');
+    }
+
+    // ============================
+    // OUTSTANDING INVOICES PDF
+    // ============================
+    async exportOutstandingInvoicesToPDF(options: { search?: string; bucket?: string } = {}): Promise<PDFResult> {
+        const report = await this.getOutstandingInvoices();
+        const search = (options.search || '').trim().toLowerCase();
+        const bucket = (options.bucket || 'ALL').trim();
+
+        const invoices = report.rows.filter((row) => {
+            if (bucket && bucket !== 'ALL' && row.Bucket !== bucket) return false;
+            if (!search) return true;
+            return (
+                (row.InvoiceNumber || '').toLowerCase().includes(search) ||
+                (row.CustomerName || '').toLowerCase().includes(search) ||
+                (row.CustomerPhone || '').includes(search) ||
+                (row.CustomerAddress || '').toLowerCase().includes(search)
+            );
+        });
+
+        const totals = invoices.reduce(
+            (acc, row) => {
+                acc.TotalAmount += Number(row.TotalAmount || 0);
+                acc.PaidAmount += Number(row.PaidAmount || 0);
+                acc.BalanceAmount += Number(row.BalanceAmount || 0);
+                return acc;
+            },
+            { TotalAmount: 0, PaidAmount: 0, BalanceAmount: 0 },
+        );
+
+        const rows = invoices.map((row) => [
+            row.CustomerName || 'Walk-in Customer',
+            row.CustomerPhone || '-',
+            row.InvoiceNumber || '-',
+            this.pdfDate(row.InvoiceDate),
+            (row.PaymentMode || '-').toUpperCase(),
+            this.pdfMoney(row.TotalAmount),
+            this.pdfMoney(row.PaidAmount),
+            this.pdfMoney(row.BalanceAmount),
+            String(row.AgeDays ?? 0),
+        ]);
+
+        const buffer = await renderTablePDF({
+            title: 'Outstanding Invoices',
+            subtitle: `Unpaid invoices${bucket && bucket !== 'ALL' ? `  |  Aging: ${bucket} days` : ''}${search ? `  |  Search: ${options.search}` : ''}`,
+            summary: [
+                `Invoices: ${invoices.length}`,
+                `Total: LKR ${this.pdfMoney(totals.TotalAmount)}`,
+                `Paid: LKR ${this.pdfMoney(totals.PaidAmount)}`,
+                `Pending: LKR ${this.pdfMoney(totals.BalanceAmount)}`,
+            ],
+            columns: [
+                { label: 'Customer', weight: 2 },
+                { label: 'Phone', weight: 1.1 },
+                { label: 'Invoice', weight: 1.2 },
+                { label: 'Date', weight: 1 },
+                { label: 'Mode', weight: 0.85, align: 'center' },
+                { label: 'Amount (LKR)', weight: 1.2, align: 'right' },
+                { label: 'Paid (LKR)', weight: 1.2, align: 'right' },
+                { label: 'Pending (LKR)', weight: 1.25, align: 'right' },
+                { label: 'Days', weight: 0.6, align: 'center' },
+            ],
+            rows,
+            footerRows: [
+                [
+                    'GRAND TOTAL',
+                    '',
+                    '',
+                    '',
+                    '',
+                    this.pdfMoney(totals.TotalAmount),
+                    this.pdfMoney(totals.PaidAmount),
+                    this.pdfMoney(totals.BalanceAmount),
+                    '',
+                ],
+            ],
+            emptyText: 'No outstanding invoices found',
+        });
+
+        return this.pdfFile(buffer, 'Outstanding_Invoices');
+    }
+
+    // ============================
+    // PROFIT AND LOSS PDF
+    // ============================
+    async exportProfitLossToPDF(filters: DateFilterOptions): Promise<PDFResult> {
+        const report = await this.getProfitLossReport(filters);
+        const summary = report.summary;
+
+        const rows = report.sales.map((sale) => [
+            sale.InvoiceNumber || '-',
+            this.pdfDate(sale.CreatedAt),
+            this.pdfMoney(sale.TotalAmount),
+            sale.IsCreditSale ? 'Credit' : 'Cash',
+            String(sale.Items ?? 0),
+        ]);
+
+        const invoiceTotal = report.sales.reduce(
+            (sum, sale) => sum + Number(sale.TotalAmount || 0),
+            0,
+        );
+
+        const buffer = await renderTablePDF({
+            title: 'Profit & Loss Report',
+            subtitle: this.pdfPeriod(filters.startDate, filters.endDate),
+            summary: [
+                `Sales: ${summary.totalSales}`,
+                `Revenue: LKR ${this.pdfMoney(summary.totalRevenue)}`,
+                `Cost: LKR ${this.pdfMoney(summary.totalCost)}`,
+                `Profit: LKR ${this.pdfMoney(summary.totalProfit)}`,
+                `Margin: ${Number(summary.profitMargin || 0).toFixed(1)}%`,
+            ],
+            columns: [
+                { label: 'Invoice', weight: 1.3 },
+                { label: 'Date', weight: 1.1 },
+                { label: 'Amount (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Type', weight: 0.8, align: 'center' },
+                { label: 'Items', weight: 0.6, align: 'center' },
+            ],
+            rows,
+            footerRows: [['TOTAL', '', this.pdfMoney(invoiceTotal), '', '']],
+            emptyText: 'No sales found',
+        });
+
+        return this.pdfFile(buffer, 'Profit_And_Loss');
+    }
+
+    // ============================
+    // CHEQUE REPORT PDF (credit or supplier)
+    // ============================
+    async exportChequeReportToPDF(
+        reportType: ChequeReportType,
+        filters: ChequeReportFilters,
+    ): Promise<PDFResult> {
+        const report =
+            reportType === 'credit'
+                ? await this.getCreditChequeReport(filters)
+                : await this.getSupplierChequeReport(filters);
+
+        const rows = report.rows.map((row) => [
+            row.ChequeNumber || '-',
+            this.pdfDate(`${row.ChequeDate}T00:00:00Z`),
+            row.PartyName || '-',
+            row.PartyPhone || '-',
+            this.pdfMoney(row.Amount),
+            (row.Status || '-').toUpperCase(),
+        ]);
+
+        const totals = report.totals;
+        const filtersText: string[] = [];
+        if (filters.startDate || filters.endDate) {
+            filtersText.push(this.pdfPeriod(filters.startDate, filters.endDate));
+        }
+        if (filters.status) filtersText.push(`Status: ${filters.status.toUpperCase()}`);
+        if (filters.search) filtersText.push(`Search: ${filters.search}`);
+
+        const buffer = await renderTablePDF({
+            title: reportType === 'credit' ? 'Credit Customer Cheques' : 'Supplier Cheques',
+            subtitle:
+                (reportType === 'credit'
+                    ? 'Cheques received from credit customers'
+                    : 'Cheques issued to suppliers') +
+                (filtersText.length ? `  |  ${filtersText.join('  |  ')}` : ''),
+            summary: [
+                `Cheques: ${totals.TotalCheques}`,
+                `Total: LKR ${this.pdfMoney(totals.TotalAmount)}`,
+                `Pending: LKR ${this.pdfMoney(totals.PendingAmount)}`,
+                `Cleared: LKR ${this.pdfMoney(totals.ClearedAmount)}`,
+                `Bounced: LKR ${this.pdfMoney(totals.BouncedAmount)}`,
+            ],
+            columns: [
+                { label: 'Cheque No', weight: 1.3 },
+                { label: 'Date', weight: 1 },
+                { label: 'Party', weight: 2.4 },
+                { label: 'Phone', weight: 1.2 },
+                { label: 'Amount (LKR)', weight: 1.3, align: 'right' },
+                { label: 'Status', weight: 0.9, align: 'center' },
+            ],
+            rows,
+            footerRows: [['TOTAL', '', '', '', this.pdfMoney(totals.TotalAmount), '']],
+            emptyText: 'No cheques found for the selected filters',
+        });
+
+        return this.pdfFile(
+            buffer,
+            reportType === 'credit' ? 'Credit_Customer_Cheques' : 'Supplier_Cheques',
+        );
+    }
+
+    // ============================
+    // CASH FLOW (CASH IN) PDF
+    // ============================
+    async exportCashFlowToPDF(filters: {
+        startDate?: Date;
+        endDate?: Date;
+        category?: string;
+        search?: string;
+    }): Promise<PDFResult> {
+        const where: Prisma.ManualCashEntriesWhereInput = { Type: 'IN' };
+
+        if (filters.category) {
+            where.Category = filters.category;
+        }
+
+        const range: Prisma.DateTimeFilter = {};
+        if (filters.startDate) range.gte = filters.startDate;
+        if (filters.endDate) {
+            const end = new Date(filters.endDate);
+            end.setUTCDate(end.getUTCDate() + 1);
+            range.lt = end;
+        }
+        if (Object.keys(range).length > 0) {
+            where.Date = range;
+        }
+
+        const search = (filters.search || '').trim();
+        if (search) {
+            where.OR = [
+                { Category: { contains: search, mode: 'insensitive' } },
+                { Description: { contains: search, mode: 'insensitive' } },
+            ];
+        }
+
+        const entries = await this.prisma.manualCashEntries.findMany({
+            where,
+            orderBy: { Date: 'desc' },
+        });
+
+        const rows = entries.map((entry) => {
+            const date = new Date(entry.Date);
+            return [
+                date.toLocaleString('en-GB', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                }),
+                date.toISOString().slice(0, 7),
+                entry.Category || '-',
+                entry.Description || '-',
+                this.pdfMoney(entry.Amount),
+            ];
+        });
+
+        const total = entries.reduce((sum, entry) => sum + Number(entry.Amount || 0), 0);
+        const average = entries.length ? total / entries.length : 0;
+        const largest = entries.reduce(
+            (max, entry) => Math.max(max, Number(entry.Amount || 0)),
+            0,
+        );
+
+        const filtersText: string[] = [
+            this.pdfPeriod(filters.startDate, filters.endDate),
+        ];
+        if (filters.category) filtersText.push(`Category: ${filters.category}`);
+        if (search) filtersText.push(`Search: ${search}`);
+
+        const buffer = await renderTablePDF({
+            title: 'Cash Flow Report',
+            subtitle: `Cash in from manual cash entries  |  ${filtersText.join('  |  ')}`,
+            summary: [
+                `Entries: ${entries.length}`,
+                `Total Cash In: LKR ${this.pdfMoney(total)}`,
+                `Average: LKR ${this.pdfMoney(average)}`,
+                `Largest: LKR ${this.pdfMoney(largest)}`,
+            ],
+            columns: [
+                { label: 'Date', weight: 1.5 },
+                { label: 'Month', weight: 0.8 },
+                { label: 'Category', weight: 1.4 },
+                { label: 'Description', weight: 3.2 },
+                { label: 'Cash In (LKR)', weight: 1.3, align: 'right' },
+            ],
+            rows,
+            footerRows: [['TOTAL', '', '', '', this.pdfMoney(total)]],
+            emptyText: 'No cash in entries found for the selected filters',
+        });
+
+        return this.pdfFile(buffer, 'Cash_Flow_Report');
     }
 }
 
