@@ -76,7 +76,7 @@ export class DashboardService {
         const offset = (zoneName || '').match(/GMT([+-])(\d{2}):(\d{2})/);
         const offsetMinutes = offset
             ? (offset[1] === '-' ? -1 : 1) *
-              (Number(offset[2]) * 60 + Number(offset[3]))
+            (Number(offset[2]) * 60 + Number(offset[3]))
             : 0;
 
         return new Date(
@@ -227,7 +227,7 @@ export class DashboardService {
         const sales =
             await this.prisma.sales.findMany({
 
-                                where: {
+                where: {
 
                     Status: { notIn: [2, 4] },
 
@@ -273,9 +273,9 @@ export class DashboardService {
                         sale =>
                             sale.CreatedAt >= date &&
                             sale.CreatedAt <
-                                new Date(
-                                    date.getTime() + 24 * 60 * 60 * 1000
-                                )
+                            new Date(
+                                date.getTime() + 24 * 60 * 60 * 1000
+                            )
                     )
                     .reduce(
                         (sum, sale) =>
@@ -396,7 +396,7 @@ export class DashboardService {
                 (a, b) =>
                     b.quantity - a.quantity
             )
-            .slice(0, 5);
+            .slice(0, 20);
 
 
     }
