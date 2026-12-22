@@ -84,6 +84,36 @@ export class DashboardService {
         );
     }
 
+    // The start of a shop-local day (YYYY-MM-DD) as a real UTC instant.
+    // Returns null when the date is missing or not valid.
+    private shopDayStart(dateStr?: string): Date | null {
+        if (!dateStr) return null;
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+        if (!match) return null;
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+        const timeZone = process.env.APP_TIME_ZONE || 'Asia/Colombo';
+        const probe = new Date(Date.UTC(year, month - 1, day, 12));
+        const zoneName = new Intl.DateTimeFormat('en-US', {
+            timeZone,
+            timeZoneName: 'longOffset',
+        })
+            .formatToParts(probe)
+            .find((p) => p.type === 'timeZoneName')?.value;
+        const offset = (zoneName || '').match(/GMT([+-])(\d{2}):(\d{2})/);
+        const offsetMinutes = offset
+            ? (offset[1] === '-' ? -1 : 1) *
+            (Number(offset[2]) * 60 + Number(offset[3]))
+            : 0;
+
+        return new Date(
+            Date.UTC(year, month - 1, day) - offsetMinutes * 60 * 1000
+        );
+    }
+
     async getStats() {
 
 
@@ -314,22 +344,38 @@ export class DashboardService {
 
 
     // =====================
-    // TOP PRODUCTS
+    // TOP PRODUCTS (PRODUCT-WISE SALES)
     // =====================
 
 
-    async getTopProducts() {
+    async getTopProducts(startDate?: string, endDate?: string) {
 
+
+        const from = this.shopDayStart(startDate);
+        const to = this.shopDayStart(endDate);
+
+        const createdAt: { gte?: Date; lt?: Date } = {};
+        if (from) createdAt.gte = from;
+        if (to) createdAt.lt = new Date(to.getTime() + 24 * 60 * 60 * 1000);
 
         const items =
             await this.prisma.saleItems.findMany({
 
                 where: {
+
                     Products: { IsTestProduct: false },
+
                     Sales: {
+
                         Status: { notIn: [2, 4] },
-                        ...this.notTestSales()
+
+                        ...this.notTestSales(),
+
+                        ...(Object.keys(createdAt).length > 0
+                            ? { CreatedAt: createdAt }
+                            : {})
                     }
+
                 },
 
                 include: {
@@ -344,6 +390,7 @@ export class DashboardService {
             new Map<
                 string,
                 {
+                    id: string;
                     name: string;
                     quantity: number;
                     revenue: number;
@@ -355,29 +402,34 @@ export class DashboardService {
         for (const item of items) {
 
 
+            const id =
+                item.ProductId;
+
             const name =
                 item.Products.Name;
 
 
 
-            if (!map.has(name)) {
+            if (!map.has(id)) {
 
 
                 map.set(
-                    name,
+                    id,
                     {
+                        id,
                         name,
                         quantity: 0,
                         revenue: 0
                     }
                 );
 
+
             }
 
 
 
             const product =
-                map.get(name)!;
+                map.get(id)!;
 
 
 
@@ -394,10 +446,9 @@ export class DashboardService {
         )
             .sort(
                 (a, b) =>
-                    b.quantity - a.quantity
-            )
-            .slice(0, 20);
-
+                    b.quantity - a.quantity ||
+                    b.revenue - a.revenue
+            );
 
     }
 
@@ -407,9 +458,7 @@ export class DashboardService {
     // LOW STOCK PRODUCTS
     // =====================
 
-
     async getLowStockProducts() {
-
 
         const products =
             await this.prisma.products.findMany({
@@ -441,8 +490,6 @@ export class DashboardService {
                 p.StockQty <= p.ReorderLevel
         );
 
-
     }
-
 
 }

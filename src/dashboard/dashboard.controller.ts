@@ -1,4 +1,4 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Query } from '@nestjs/common';
 import { DashboardService } from './dashboard.service';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 
@@ -20,8 +20,11 @@ export class DashboardController {
 
     @Get('top-products')
     @Permissions('canViewDashboard')
-    getTopProducts() {
-        return this.service.getTopProducts();
+    getTopProducts(
+        @Query('startDate') startDate?: string,
+        @Query('endDate') endDate?: string,
+    ) {
+        return this.service.getTopProducts(startDate, endDate);
     }
 
     @Get('low-stock-products')
