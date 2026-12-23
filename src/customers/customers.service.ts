@@ -30,6 +30,7 @@ export class CustomersService {
         Phone: true,
         Email: true,
         Address: true,
+        Route: true,
         City: true,
         State: true,
         Country: true,
@@ -69,6 +70,7 @@ export class CustomersService {
         LoyaltyTier: true,
         IsBlocked: true,
         IsTestCustomer: true,
+        Route: true,
         Sales: {
           where: {
             BalanceAmount: {
@@ -118,6 +120,7 @@ export class CustomersService {
         LoyaltyTier: customer.LoyaltyTier,
         IsBlocked: customer.IsBlocked,
         IsTestCustomer: customer.IsTestCustomer,
+        Route: customer.Route,
         TotalPurchases: totalPurchases,
         TotalPaid: totalPaid,
         TotalBalance: totalBalance,
@@ -173,6 +176,7 @@ export class CustomersService {
       State: customer.State,
       PostalCode: customer.PostalCode,
       Country: customer.Country,
+      Route: customer.Route,
       AlternativePhone: customer.AlternativePhone,
       CompanyName: customer.CompanyName,
       TaxNumber: customer.TaxNumber,
@@ -251,6 +255,7 @@ export class CustomersService {
         State: dto.State || null,
         PostalCode: dto.PostalCode || null,
         Country: dto.Country || 'Bangladesh',
+        Route: dto.Route || 'Jaffna',
         AlternativePhone: dto.AlternativePhone || null,
         CreditLimit: creditLimit,
         CreditBalance: 0,
@@ -335,6 +340,7 @@ export class CustomersService {
         State: dto.State ?? customer.State,
         PostalCode: dto.PostalCode ?? customer.PostalCode,
         Country: dto.Country ?? customer.Country,
+        Route: dto.Route ?? customer.Route,
         AlternativePhone: dto.AlternativePhone ?? customer.AlternativePhone,
         CreditLimit: dto.CreditLimit !== undefined ? dto.CreditLimit : customer.CreditLimit,
         AvailableCredit:

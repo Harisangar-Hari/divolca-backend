@@ -52,6 +52,10 @@ export class CreateCustomerDto {
 
     @IsOptional()
     @IsString()
+    Route?: string;
+
+    @IsOptional()
+    @IsString()
     AlternativePhone?: string;
 
     @IsOptional()

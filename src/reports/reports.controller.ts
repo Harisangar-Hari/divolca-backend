@@ -167,13 +167,14 @@ export class ReportsController {
     @ApiOperation({ summary: 'Export customer aging summary to PDF' })
     @HttpCode(HttpStatus.OK)
     async exportCustomerAgingToPDF(
-        @Body() filters: { search?: string; customerType?: string },
+        @Body() filters: { search?: string; customerType?: string; route?: string },
         @Res() res: Response,
     ) {
         return this.sendPDF(res, () =>
             this.reportsService.exportCustomerAgingToPDF({
                 search: filters?.search,
                 customerType: filters?.customerType,
+                route: filters?.route,
             }),
         );
     }
@@ -183,13 +184,14 @@ export class ReportsController {
     @ApiOperation({ summary: 'Export outstanding invoices to PDF' })
     @HttpCode(HttpStatus.OK)
     async exportOutstandingInvoicesToPDF(
-        @Body() filters: { search?: string; bucket?: string },
+        @Body() filters: { search?: string; bucket?: string; route?: string },
         @Res() res: Response,
     ) {
         return this.sendPDF(res, () =>
             this.reportsService.exportOutstandingInvoicesToPDF({
                 search: filters?.search,
                 bucket: filters?.bucket,
+                route: filters?.route,
             }),
         );
     }

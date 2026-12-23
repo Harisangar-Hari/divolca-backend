@@ -768,6 +768,7 @@ export class ReportsService {
             Phone: customer.Phone,
             Email: customer.Email,
             Address: customer.Address,
+            Route: customer.Route || 'Jaffna',
             CustomerType: customer.CustomerType,
             CreditBalance: customer.CreditBalance,
             CreditLimit: customer.CreditLimit,
@@ -1029,6 +1030,7 @@ export class ReportsService {
                 CustomerPhone: customer.Phone,
                 CustomerEmail: customer.Email,
                 CustomerAddress: customer.Address || '',
+                CustomerRoute: customer.Route || 'Jaffna',
                 CustomerType: customer.CustomerType,
                 CreditLimit: Number(customer.CreditLimit || 0),
                 CreditBalance: Number(customer.CreditBalance || 0),
@@ -1100,6 +1102,7 @@ export class ReportsService {
                         Name: true,
                         Phone: true,
                         Address: true,
+                        Route: true,
                         CustomerType: true,
                     },
                 },
@@ -1132,6 +1135,7 @@ export class ReportsService {
                 CustomerName: sale.Customers?.Name || 'Walk-in Customer',
                 CustomerPhone: sale.Customers?.Phone || '',
                 CustomerAddress: sale.Customers?.Address || '',
+                CustomerRoute: sale.Customers?.Route || '',
                 CustomerType: sale.Customers?.CustomerType || 'RETAIL',
 
                 PaymentMode: sale.paymentMode || 'cash',
@@ -1924,19 +1928,22 @@ export class ReportsService {
     // ============================
     // CUSTOMER AGING SUMMARY PDF
     // ============================
-    async exportCustomerAgingToPDF(options: { search?: string; customerType?: string } = {}): Promise<PDFResult> {
+    async exportCustomerAgingToPDF(options: { search?: string; customerType?: string; route?: string } = {}): Promise<PDFResult> {
         const report = await this.getCustomerAging();
         const search = (options.search || '').trim().toLowerCase();
         const type = (options.customerType || 'ALL').toUpperCase();
+        const route = (options.route || 'ALL').trim().toUpperCase();
 
         const customers = report.customers.filter((customer) => {
             if (type && type !== 'ALL' && customer.CustomerType !== type) return false;
+            if (route && route !== 'ALL' && (customer.CustomerRoute || '').toUpperCase() !== route) return false;
             if (!search) return true;
             return (
                 (customer.CustomerName || '').toLowerCase().includes(search) ||
                 (customer.CustomerPhone || '').includes(search) ||
                 (customer.CustomerEmail || '').toLowerCase().includes(search) ||
-                (customer.CustomerAddress || '').toLowerCase().includes(search)
+                (customer.CustomerAddress || '').toLowerCase().includes(search) ||
+                (customer.CustomerRoute || '').toLowerCase().includes(search)
             );
         });
 
@@ -1963,6 +1970,7 @@ export class ReportsService {
                 customer.CustomerName || '-',
                 customer.CustomerPhone || '-',
                 customer.CustomerType || '-',
+                customer.CustomerRoute || '-',
                 this.pdfMoney(customer.days0to30),
                 this.pdfMoney(customer.days31to60),
                 this.pdfMoney(customer.days61to90),
@@ -1975,7 +1983,7 @@ export class ReportsService {
 
         const buffer = await renderTablePDF({
             title: 'Customer Aging Summary',
-            subtitle: `Customers with outstanding balances${type && type !== 'ALL' ? `  |  Type: ${type}` : ''}${search ? `  |  Search: ${options.search}` : ''}`,
+            subtitle: `Customers with outstanding balances${type && type !== 'ALL' ? `  |  Type: ${type}` : ''}${route && route !== 'ALL' ? `  |  Route: ${options.route}` : ''}${search ? `  |  Search: ${options.search}` : ''}`,
             summary: [
                 `Customers: ${customers.length}`,
                 `Total Outstanding: LKR ${this.pdfMoney(totals.TotalOutstanding)}`,
@@ -1986,6 +1994,7 @@ export class ReportsService {
                 { label: 'Customer', weight: 2 },
                 { label: 'Phone', weight: 1.05 },
                 { label: 'Type', weight: 0.95 },
+                { label: 'Route', weight: 0.8 },
                 { label: '0-30', weight: 1, align: 'right' },
                 { label: '31-60', weight: 1, align: 'right' },
                 { label: '61-90', weight: 1, align: 'right' },
@@ -1998,6 +2007,7 @@ export class ReportsService {
             footerRows: [
                 [
                     'GRAND TOTAL',
+                    '',
                     '',
                     '',
                     this.pdfMoney(totals.days0to30),
@@ -2018,19 +2028,22 @@ export class ReportsService {
     // ============================
     // OUTSTANDING INVOICES PDF
     // ============================
-    async exportOutstandingInvoicesToPDF(options: { search?: string; bucket?: string } = {}): Promise<PDFResult> {
+    async exportOutstandingInvoicesToPDF(options: { search?: string; bucket?: string; route?: string } = {}): Promise<PDFResult> {
         const report = await this.getOutstandingInvoices();
         const search = (options.search || '').trim().toLowerCase();
         const bucket = (options.bucket || 'ALL').trim();
+        const route = (options.route || 'ALL').trim().toUpperCase();
 
         const invoices = report.rows.filter((row) => {
             if (bucket && bucket !== 'ALL' && row.Bucket !== bucket) return false;
+            if (route && route !== 'ALL' && (row.CustomerRoute || '').toUpperCase() !== route) return false;
             if (!search) return true;
             return (
                 (row.InvoiceNumber || '').toLowerCase().includes(search) ||
                 (row.CustomerName || '').toLowerCase().includes(search) ||
                 (row.CustomerPhone || '').includes(search) ||
-                (row.CustomerAddress || '').toLowerCase().includes(search)
+                (row.CustomerAddress || '').toLowerCase().includes(search) ||
+                (row.CustomerRoute || '').toLowerCase().includes(search)
             );
         });
 
@@ -2046,6 +2059,7 @@ export class ReportsService {
 
         const rows = invoices.map((row) => [
             row.CustomerName || 'Walk-in Customer',
+            row.CustomerRoute || '-',
             row.CustomerPhone || '-',
             row.InvoiceNumber || '-',
             this.pdfDate(row.InvoiceDate),
@@ -2058,7 +2072,7 @@ export class ReportsService {
 
         const buffer = await renderTablePDF({
             title: 'Outstanding Invoices',
-            subtitle: `Unpaid invoices${bucket && bucket !== 'ALL' ? `  |  Aging: ${bucket} days` : ''}${search ? `  |  Search: ${options.search}` : ''}`,
+            subtitle: `Unpaid invoices${bucket && bucket !== 'ALL' ? `  |  Aging: ${bucket} days` : ''}${route && route !== 'ALL' ? `  |  Route: ${options.route}` : ''}${search ? `  |  Search: ${options.search}` : ''}`,
             summary: [
                 `Invoices: ${invoices.length}`,
                 `Total: LKR ${this.pdfMoney(totals.TotalAmount)}`,
@@ -2067,6 +2081,7 @@ export class ReportsService {
             ],
             columns: [
                 { label: 'Customer', weight: 2 },
+                { label: 'Route', weight: 0.8 },
                 { label: 'Phone', weight: 1.1 },
                 { label: 'Invoice', weight: 1.2 },
                 { label: 'Date', weight: 1 },
@@ -2080,6 +2095,7 @@ export class ReportsService {
             footerRows: [
                 [
                     'GRAND TOTAL',
+                    '',
                     '',
                     '',
                     '',

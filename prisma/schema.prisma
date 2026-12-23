@@ -89,6 +89,7 @@ model Customers {
   DeliveryAddress String? // Separate delivery address
   BillingAddress  String? // Separate billing address
   City            String?
+  Route           String? @default("Jaffna")
   State           String?
   PostalCode      String?
   Country         String? @default("Bangladesh")
